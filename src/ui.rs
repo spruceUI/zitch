@@ -363,13 +363,145 @@ const MORE_LOOKAHEAD: usize = 12;
 /// Tiles past each end of a row's view whose covers load ahead.
 const PREFETCH_TILES: usize = 2;
 
-/// One finger on the home screen. egui's own drag-to-scroll would give the
-/// gesture to whichever row it started on and drop the vertical part, so
-/// the list decides the axis itself from the first few points of motion.
+/// One finger on a page that scrolls both ways. egui's own drag-to-scroll
+/// would give the gesture to whichever row it started on and drop the
+/// vertical part, so the page decides the axis itself from the first few
+/// points of motion.
+#[derive(Debug)]
 struct Swipe {
     axis: Option<usize>,
     row: Option<usize>,
     travel: egui::Vec2,
+}
+
+/// A page's touch scrolling: the drag in progress and the fling after it.
+#[derive(Debug, Default)]
+struct Touch {
+    swipe: Option<Swipe>,
+    /// Travel the page has yet to follow. A panel reports on its own
+    /// clock, one or two times a frame, so the travel is spread out.
+    owed: f32,
+    /// Velocity left over from a swipe, in points per second, and the row it
+    /// applies to when horizontal.
+    fling: egui::Vec2,
+    fling_row: Option<usize>,
+}
+
+impl Touch {
+    fn idle(&self) -> bool {
+        self.swipe.is_none() && self.fling == egui::Vec2::ZERO
+    }
+
+    fn stop(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Reads this frame's drag and fling over `rect`. Returns the axis to
+    /// scroll, how far the finger moved along it, and the row the gesture
+    /// began on, which `row_at` names. Sensed before the page's widgets
+    /// are added, so they still receive their clicks.
+    fn step(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        id: &str,
+        row_at: impl FnOnce(egui::Pos2) -> Option<usize>,
+    ) -> Option<(usize, f32, Option<usize>)> {
+        if !CUSTOM_SWIPE {
+            return None;
+        }
+        // Sensed from the start, so the first touch finds it in place.
+        let drag = ui.interact(rect, ui.id().with(id), Sense::drag());
+        if !ui.input(|i| i.has_touch_screen()) {
+            return None;
+        }
+        if drag.drag_started() {
+            self.swipe = Some(Swipe {
+                axis: None,
+                row: drag.interact_pointer_pos().and_then(row_at),
+                travel: egui::Vec2::ZERO,
+            });
+            self.fling = egui::Vec2::ZERO;
+            self.owed = 0.0;
+        }
+        let dt = ui.input(|i| i.stable_dt).min(0.1);
+        let mut moved = None;
+        if drag.dragged()
+            && let Some(swipe) = self.swipe.as_mut()
+        {
+            let delta = drag.drag_delta();
+            if swipe.axis.is_none() {
+                swipe.travel += delta;
+                if swipe.travel.length() > SWIPE_LOCK {
+                    swipe.axis = Some(if swipe.travel.x.abs() > swipe.travel.y.abs() {
+                        0
+                    } else {
+                        1
+                    });
+                }
+            }
+            if let Some(axis) = swipe.axis {
+                self.owed += delta[axis];
+                let mut by = self.owed * (1.0 - (-dt * SWIPE_SMOOTHING).exp());
+                if (self.owed - by).abs() < 0.5 {
+                    by = self.owed;
+                } else {
+                    ui.ctx().request_repaint();
+                }
+                self.owed -= by;
+                moved = Some((axis, by, swipe.row));
+            }
+        }
+        if drag.drag_stopped()
+            && let Some(swipe) = self.swipe.take()
+        {
+            if let Some(axis) = swipe.axis {
+                moved = Some((axis, std::mem::take(&mut self.owed), swipe.row));
+            }
+            let velocity = ui.input(|i| i.pointer.velocity());
+            self.fling = match swipe.axis {
+                Some(0) => vec2(velocity.x, 0.0),
+                Some(1) => vec2(0.0, velocity.y),
+                _ => egui::Vec2::ZERO,
+            };
+            self.fling_row = swipe.row;
+        }
+        if self.fling != egui::Vec2::ZERO {
+            let owed = moved.map_or(0.0, |(_, by, _)| by);
+            for axis in 0..2 {
+                let v = &mut self.fling[axis];
+                let friction = FLING_FRICTION * dt;
+                if friction > v.abs() || v.abs() < FLING_STOP {
+                    *v = 0.0;
+                } else {
+                    *v -= friction * v.signum();
+                    moved = Some((axis, owed + *v * dt, self.fling_row));
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        moved
+    }
+}
+
+/// Moves a scroll `offset` by a finger's travel, stopping at the ends.
+/// Returns whether it stopped short.
+fn drag_scroll(offset: &mut f32, by: f32, max: f32) -> bool {
+    let next = *offset - by;
+    *offset = next.clamp(0.0, max);
+    *offset != next
+}
+
+/// Scroll areas under a [`Touch`] leave the finger to it.
+fn swipe_source() -> egui::scroll_area::ScrollSource {
+    if CUSTOM_SWIPE {
+        egui::scroll_area::ScrollSource {
+            drag: egui::scroll_area::DragScroll::Never,
+            ..Default::default()
+        }
+    } else {
+        egui::scroll_area::ScrollSource::default()
+    }
 }
 
 /// The axis-locked swipe on touch screens. Off, egui's own drag-to-scroll
@@ -378,6 +510,9 @@ const CUSTOM_SWIPE: bool = true;
 const SWIPE_LOCK: f32 = 8.0;
 const FLING_FRICTION: f32 = 1000.0;
 const FLING_STOP: f32 = 20.0;
+/// How fast the page closes on a dragging finger, eased the way
+/// [`FOLLOW_SPEED`] is. About half the gap each frame.
+const SWIPE_SMOOTHING: f32 = 40.0;
 /// How fast a follow-scroll closes on its goal, as the fraction of the
 /// remaining distance covered per second (exponential ease-out).
 const FOLLOW_SPEED: f32 = 14.0;
@@ -455,12 +590,7 @@ pub struct Rows {
     /// The list's visible height, as last laid out.
     view_height: f32,
     last_pointer: Option<egui::Pos2>,
-    /// A touch drag in progress, once it has picked an axis.
-    swipe: Option<Swipe>,
-    /// Velocity left over from a swipe, in points per second, and the row it
-    /// applies to when horizontal.
-    fling: egui::Vec2,
-    fling_row: Option<usize>,
+    touch: Touch,
     /// The focused tile's animated cover, while it has one.
     playing: Option<Playing>,
 }
@@ -473,9 +603,7 @@ impl Rows {
         let focused = self.touched.then(|| self.focused_game()).flatten();
         self.sections = sections;
         // A gesture in flight indexes rows that may no longer exist.
-        self.swipe = None;
-        self.fling = egui::Vec2::ZERO;
-        self.fling_row = None;
+        self.touch.stop();
         self.cols.resize(self.sections.len(), 0);
         self.hscroll.resize(self.sections.len(), 0.0);
         self.hgoal.resize(self.sections.len(), None);
@@ -666,14 +794,7 @@ pub fn library(
     let viewport_height = ui.available_height();
     rows.view_height = viewport_height;
     let list_rect = ui.available_rect_before_wrap();
-    let no_drag = if CUSTOM_SWIPE {
-        egui::scroll_area::ScrollSource {
-            drag: egui::scroll_area::DragScroll::Never,
-            ..Default::default()
-        }
-    } else {
-        egui::scroll_area::ScrollSource::default()
-    };
+    let no_drag = swipe_source();
     let (set_vscroll, set_hscroll) = swipe(ui, rows, list_rect);
     let mut area = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -711,8 +832,7 @@ pub fn library(
     // opens under the cursor does not start focused on whatever is beneath.
     let pointer = ui.input(|input| input.pointer.latest_pos());
     let pointer_moved = matches!((rows.last_pointer, pointer), (Some(a), Some(b)) if a != b)
-        && rows.swipe.is_none()
-        && rows.fling == egui::Vec2::ZERO;
+        && rows.touch.idle();
     rows.last_pointer = pointer;
 
     // Playback follows focus: the focused game's animation, or none.
@@ -834,7 +954,12 @@ pub fn library(
                     PREFETCH_TILES as f32 * stride,
                     tile_height + m.header_height,
                 ));
-                for col in first.saturating_sub(PREFETCH_TILES)..(last + PREFETCH_TILES).min(count)
+                for (col, id) in section
+                    .games
+                    .iter()
+                    .enumerate()
+                    .take(last + PREFETCH_TILES)
+                    .skip(first.saturating_sub(PREFETCH_TILES))
                 {
                     let rect = Rect::from_min_size(
                         strip_rect.min + vec2(ring + col as f32 * stride, ring),
@@ -842,8 +967,7 @@ pub fn library(
                     );
                     if !ui.is_rect_visible(rect)
                         && near.intersects(rect)
-                        && let Some(url) =
-                            games.get(&section.games[col]).and_then(|g| tile_cover(g))
+                        && let Some(url) = games.get(id).and_then(|g| tile_cover(g))
                     {
                         covers.prefetch(ui.ctx(), url);
                     }
@@ -863,8 +987,8 @@ pub fn library(
                     ui.painter().rect_filled(rect, m.space(6.0), TILE_BG);
                     spinner_at(ui, rect.center(), m.space(28.0), DIM);
                 }
-                for col in first..last.min(count) {
-                    let Some(game) = games.get(&section.games[col]) else {
+                for (col, id) in section.games.iter().enumerate().take(last).skip(first) {
+                    let Some(game) = games.get(id) else {
                         continue;
                     };
                     let rect = Rect::from_min_size(
@@ -932,96 +1056,28 @@ pub fn library(
 /// Reads this frame's touch drag and fling, returning the vertical offset
 /// and the (row, offset) to force on the scroll areas, if any.
 fn swipe(ui: &mut Ui, rows: &mut Rows, list_rect: Rect) -> (Option<f32>, Option<(usize, f32)>) {
-    if !CUSTOM_SWIPE || !ui.input(|i| i.has_touch_screen()) {
-        return (None, None);
-    }
-    let mut set_vscroll = None;
-    let mut set_hscroll = None;
-    // Sensed before the tiles are added so they still receive their clicks.
-    let drag = ui.interact(list_rect, ui.id().with("home-swipe"), Sense::drag());
-    if drag.drag_started() {
-        let row = drag.interact_pointer_pos().and_then(|pos| {
-            let y = pos.y - list_rect.top() + rows.vscroll;
-            rows.row_spans
-                .iter()
-                .position(|&(top, height)| y >= top && y < top + height)
-        });
-        rows.swipe = Some(Swipe {
-            axis: None,
-            row,
-            travel: egui::Vec2::ZERO,
-        });
-        rows.fling = egui::Vec2::ZERO;
-    }
-    if drag.dragged()
-        && let Some(swipe) = rows.swipe.as_mut()
-    {
-        let delta = drag.drag_delta();
-        if swipe.axis.is_none() {
-            swipe.travel += delta;
-            if swipe.travel.length() > SWIPE_LOCK {
-                swipe.axis = Some(if swipe.travel.x.abs() > swipe.travel.y.abs() {
-                    0
-                } else {
-                    1
-                });
+    let (vscroll, spans) = (rows.vscroll, &rows.row_spans);
+    let moved = rows.touch.step(ui, list_rect, "home-swipe", |pos| {
+        let y = pos.y - list_rect.top() + vscroll;
+        spans
+            .iter()
+            .position(|&(top, height)| y >= top && y < top + height)
+    });
+    match moved {
+        Some((1, by, _)) => {
+            if drag_scroll(&mut rows.vscroll, by, rows.vmax) {
+                rows.touch.fling = egui::Vec2::ZERO;
             }
+            (Some(rows.vscroll), None)
         }
-        match (swipe.axis, swipe.row) {
-            (Some(1), _) => {
-                rows.vscroll = (rows.vscroll - delta.y).clamp(0.0, rows.vmax);
-                set_vscroll = Some(rows.vscroll);
+        Some((_, by, Some(row))) => {
+            if drag_scroll(&mut rows.hscroll[row], by, rows.hmax[row]) {
+                rows.touch.fling = egui::Vec2::ZERO;
             }
-            (Some(0), Some(row)) => {
-                rows.hscroll[row] = (rows.hscroll[row] - delta.x).clamp(0.0, rows.hmax[row]);
-                set_hscroll = Some((row, rows.hscroll[row]));
-            }
-            _ => {}
+            (None, Some((row, rows.hscroll[row])))
         }
+        _ => (None, None),
     }
-    if drag.drag_stopped()
-        && let Some(swipe) = rows.swipe.take()
-    {
-        let velocity = ui.input(|i| i.pointer.velocity());
-        rows.fling = match swipe.axis {
-            Some(0) => vec2(velocity.x, 0.0),
-            Some(1) => vec2(0.0, velocity.y),
-            _ => egui::Vec2::ZERO,
-        };
-        rows.fling_row = swipe.row;
-    }
-    if rows.fling != egui::Vec2::ZERO {
-        let dt = ui.input(|i| i.stable_dt).min(0.1);
-        for d in 0..2 {
-            let v = &mut rows.fling[d];
-            let friction = FLING_FRICTION * dt;
-            if friction > v.abs() || v.abs() < FLING_STOP {
-                *v = 0.0;
-            } else {
-                *v -= friction * v.signum();
-            }
-        }
-        if rows.fling.y != 0.0 {
-            let next = rows.vscroll - rows.fling.y * dt;
-            rows.vscroll = next.clamp(0.0, rows.vmax);
-            if rows.vscroll != next {
-                rows.fling.y = 0.0;
-            }
-            set_vscroll = Some(rows.vscroll);
-        }
-        if rows.fling.x != 0.0
-            && let Some(row) = rows.fling_row
-        {
-            let next = rows.hscroll[row] - rows.fling.x * dt;
-            rows.hscroll[row] = next.clamp(0.0, rows.hmax[row]);
-            if rows.hscroll[row] != next {
-                rows.fling.x = 0.0;
-            }
-            set_hscroll = Some((row, rows.hscroll[row]));
-        }
-        ui.ctx().request_repaint();
-    }
-    (set_vscroll, set_hscroll)
 }
 
 struct Tile<'a> {
@@ -1723,8 +1779,12 @@ pub struct PageScroll {
     vgoal: Option<f32>,
     hscroll: f32,
     hgoal: Option<f32>,
-    /// How far the page can scroll, as last laid out.
+    /// How far the page and the screenshots can scroll, as last laid out.
     vmax: f32,
+    hmax: f32,
+    /// Where the screenshots were last drawn on screen.
+    strip: Option<Rect>,
+    touch: Touch,
     /// The Screenshots heading's top and the bottom of the page info,
     /// relative to the page's top, as last laid out.
     heading_top: Option<f32>,
@@ -1768,10 +1828,32 @@ pub fn game_detail(
     if let Some(goal) = goal {
         page.vgoal = Some(goal.clamp(0.0, page.vmax)).filter(|&goal| goal != page.vscroll);
     }
+    let strip = page.strip.take();
+    let page_rect = ui.available_rect_before_wrap();
+    let moved = page.touch.step(ui, page_rect, "game-swipe", |pos| {
+        strip.is_some_and(|strip| strip.contains(pos)).then_some(0)
+    });
+    // A goal already at the offset makes `glide` send it as is.
+    match moved {
+        Some((1, by, _)) => {
+            if drag_scroll(&mut page.vscroll, by, page.vmax) {
+                page.touch.fling = egui::Vec2::ZERO;
+            }
+            page.vgoal = Some(page.vscroll);
+        }
+        Some((_, by, Some(_))) => {
+            if drag_scroll(&mut page.hscroll, by, page.hmax) {
+                page.touch.fling = egui::Vec2::ZERO;
+            }
+            page.hgoal = Some(page.hscroll);
+        }
+        _ => {}
+    }
     let dt = ui.input(|i| i.stable_dt).min(0.1);
     let mut area = egui::ScrollArea::vertical()
         .id_salt(("game", visit))
         .auto_shrink([false, false])
+        .scroll_source(swipe_source())
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     let mut sent = None;
     if glide(&mut page.vscroll, &mut page.vgoal, dt) {
@@ -1859,7 +1941,12 @@ fn game_summary(ui: &mut Ui, m: &Metrics, view: GameView, actions: &mut Vec<Acti
         let (cover, _) = ui.allocate_exact_size(vec2(cover_width, cover_height), Sense::hover());
         let radius = CornerRadius::same(8);
         let url = tile_cover(game);
-        if !url.is_some_and(|url| paint_cover(ui, covers, url, Variant::Detail, cover, radius)) {
+        // The tile's thumb stands in until the larger cover is made.
+        let painted = url.is_some_and(|url| {
+            paint_cover(ui, covers, url, Variant::Detail, cover, radius)
+                || paint_cover(ui, covers, url, Variant::Thumb, cover, radius)
+        });
+        if !painted {
             ui.painter().rect_filled(cover, radius, TILE_BG);
         }
         ui.vertical(|ui| {
@@ -2233,6 +2320,7 @@ fn screenshot_strip(
     let mut row = egui::ScrollArea::horizontal()
         .id_salt("screenshots")
         .auto_shrink([false, true])
+        .scroll_source(swipe_source())
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     let mut sent = None;
     if glide(&mut page.hscroll, &mut page.hgoal, dt) {
@@ -2289,6 +2377,8 @@ fn screenshot_strip(
     if sent.is_some_and(|sent| (sent - output.state.offset.x).abs() > 0.5) {
         page.hgoal = None;
     }
+    page.hmax = (output.content_size.x - output.inner_rect.width()).max(0.0);
+    page.strip = Some(area);
     // Only the column's own width: the page's layout grows to whatever is
     // allocated, and the ring's room in the margin would shift everything
     // after the strip left.
@@ -2768,18 +2858,29 @@ fn backdrop(ctx: &egui::Context, id: &str, screen: Rect, alpha: u8) -> egui::Res
         .inner
 }
 
+/// Keeps an overlay's layer above its dim. A press on the dim raises it,
+/// and egui remembers the order.
+fn over(ctx: &egui::Context, dim: &egui::Response, overlay: &egui::Response) {
+    ctx.set_sublayer(dim.layer_id, overlay.layer_id);
+}
+
 /// A card centered in `page`, the part above the footer, over a dimmed
 /// `screen`. `body` draws inside it and is told how tall the card may
 /// grow, so what it draws under its heading can scroll within that.
+/// A click on the dim goes back, as the Back button does.
 fn modal(
     ctx: &egui::Context,
     m: &Metrics,
     screen: Rect,
     page: Rect,
     id: &str,
-    body: impl FnOnce(&mut Ui, f32),
+    actions: &mut Vec<Action>,
+    body: impl FnOnce(&mut Ui, &mut Vec<Action>, f32),
 ) {
-    backdrop(ctx, &format!("{id}-dim"), screen, DIM_ALPHA);
+    let dim = backdrop(ctx, &format!("{id}-dim"), screen, DIM_ALPHA);
+    if dim.clicked() {
+        actions.push(Action::Back);
+    }
     let width = (page.width() * 0.6).clamp(m.space(320.0), m.space(560.0));
     let margin = m.space(24.0);
     let shown = egui::Area::new(egui::Id::new(id))
@@ -2796,9 +2897,10 @@ fn modal(
                 .inner_margin(margin)
                 .show(ui, |ui| {
                     ui.set_width(width);
-                    body(ui, page.height() * 0.9 - 2.0 * margin);
+                    body(ui, actions, page.height() * 0.9 - 2.0 * margin);
                 });
         });
+    over(ctx, &dim, &shown.response);
     // A centered area and a shrinking list settle over a few frames. A host
     // that redraws only on input would show the first frame's layout, so
     // ask for frames until the dialog holds still.
@@ -2854,7 +2956,7 @@ pub fn prompt(
     prompt: &Prompt,
     actions: &mut Vec<Action>,
 ) {
-    modal(ctx, m, screen, page, "prompt", |ui, budget| {
+    modal(ctx, m, screen, page, "prompt", actions, |ui, actions, budget| {
         // The dialog never outgrows the screen: under the title, the body
         // and the choices scroll together inside what is left of it.
         let top = ui.cursor().top();
@@ -3082,7 +3184,7 @@ pub fn report(
     view: &ReportView,
     actions: &mut Vec<Action>,
 ) {
-    modal(ctx, m, screen, page, "report", |ui, budget| {
+    modal(ctx, m, screen, page, "report", actions, |ui, actions, budget| {
         let top = ui.cursor().top();
         let title = if view.picked {
             view.draft.rating.label()
@@ -3596,7 +3698,7 @@ pub fn drawer(
         egui::pos2(screen.min.x - width * (1.0 - open), screen.min.y),
         vec2(width, screen.height()),
     );
-    egui::Area::new(egui::Id::new("drawer"))
+    let shown = egui::Area::new(egui::Id::new("drawer"))
         .order(egui::Order::Foreground)
         .fixed_pos(panel.min)
         .show(ctx, |ui| {
@@ -3680,6 +3782,7 @@ pub fn drawer(
                 concat!("zitch ", env!("ZITCH_VERSION")).to_string(),
             ));
         });
+    over(ctx, &dim, &shown.response);
 }
 
 /// Covers everything with one line while the app hands the screen to a
@@ -3996,6 +4099,24 @@ pub fn logo(ui: &mut Ui, m: &Metrics, glyphs: &Glyphs, shown: bool) -> Option<Re
     };
     ui.add_space(m.strip_gap);
     Some(rect)
+}
+
+/// A handheld's second screen: the logo on the page's background.
+pub fn second_screen(ui: &mut Ui, glyphs: &Glyphs) {
+    let screen = ui.max_rect();
+    ui.painter().rect_filled(screen, 0.0, BG);
+    let Some(texture) = glyphs.logo() else {
+        return;
+    };
+    let size = texture.size_vec2();
+    let width = (screen.width() * 0.4).round();
+    let rect = Rect::from_center_size(screen.center(), vec2(width, width * size.y / size.x));
+    ui.painter().image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
 }
 
 /// The strip's height, for the page that hides it.

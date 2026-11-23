@@ -1,8 +1,8 @@
 # Handhelds
 
-muOS is the first firmware zitch supports: the RG35XX H, RG40XX H and
-TrimUI Brick Pro, on Jacaranda and Andromeda. Everything below is about
-muOS until the spruceOS section at the end.
+Everything below is about muOS (RG35XX H and RG40XX H, on Jacaranda and
+Andromeda) until the [spruceOS](#spruceos) and [BananaOS](#bananaos)
+sections at the end.
 
 muOS has no X11 or Wayland, so zitch is built with the SDL2 host
 (`--no-default-features --features sdl-host`, `src/host_sdl.rs`) and linked
@@ -14,8 +14,7 @@ against the SDL2 that ships with the firmware. Everything else is static.
 - ssh access to the device as root. Pass `HANDHELD=root@<ip>` to the
   device targets.
 - `aarch64-linux-gnu-gcc` and a rustup toolchain with the
-  `aarch64-unknown-linux-gnu` target. `CARGO_CROSS` in the Makefile points at
-  `~/.cargo/bin/cargo +stable`, change it if rustup is your system cargo.
+  `aarch64-unknown-linux-gnu` target.
 - `make handheld-sysroot` pulls libc, libm, the loader, libgcc_s and libSDL2
   off the device into `target/handheld-sysroot/lib`. We link against those
   because the cross package's glibc is newer than the device's (2.38) and
@@ -151,8 +150,6 @@ deep-probe record is checked before it is offered
 without the dynamic API, SDL3, a GLFW or X11 build, or a glibc newer
 than the firmware's is left out with the reason, which becomes the
 failure when nothing else can run. Every game gets an Install button.
-Bare files butler has no installer for (`.nes`, `.gba`, ...) are queued
-with `ignoreInstallers` so they install as a copy.
 
 Each runtime below is launched without zitch's HOME and XDG variables, or
 it starts with the app's config dir instead of the firmware's. The muOS
@@ -164,7 +161,8 @@ while it runs and itself again after.
 
 Files: `.nes`, `.sfc`/`.smc`, `.gb`, `.gbc`, `.gba`, `.md`/`.gen`, `.32x`,
 `.sms`, `.gg`, `.pce`, `.lnx`, `.ngp`/`.ngc`, `.a26`,
-`.prg`/`.d64`/`.t64` (C64), `.adf` (Amiga), `.z64`/`.n64`/`.v64`, and
+`.prg`/`.d64`/`.t64` (C64), `.tap`/`.tzx`/`.z80`/`.sna`/`.szx` (ZX
+Spectrum), `.adf` (Amiga), `.z64`/`.n64`/`.v64`, and
 `.p8`/`.p8.png` PICO-8 carts, which the firmware plays with the fake-08
 core under its `PICO-8` system, no official PICO-8 binary needed, and
 `.tic` TIC-80 carts, played with the tic80 core under `TIC-80`. butler
@@ -426,3 +424,87 @@ Device notes, Brick Pro: kernel 4.9, PowerVR GE8300 with GLES through
 `trimui_inputd`, PortMaster preinstalled under
 `/mnt/SDCARD/Persistent/portmaster` with ports in `/mnt/SDCARD/Roms/ports`.
 `/usr/trimui/bin/fbscreencap` dumps the panel.
+
+## BananaOS
+
+Tested on the RG DS Plus (RK3566, Mesa Panfrost GLES, two 1024x768
+panels: the top is `DSI-2`, the bottom `DSI-1` with the touchscreen).
+[BananaOS](https://github.com/JorreFog/BananaLinux) is a Buildroot system
+with glibc 2.41 and SDL2 2.32 (KMSDRM, no X11 or Wayland), both newer than
+the muOS sysroot, so the muOS binary runs as is. Its root filesystem is a
+read-only squashfs; everything writable is under `/data`, an exFAT
+partition (no permissions, but binaries run from it).
+
+zitch is a Ports entry, not a PortMaster port: every `.sh` in
+`/data/roms/ports` is listed under the menu's Ports tile and run by
+`/usr/libexec/banana/run-port`, which gives it the top panel
+(`SDL_KMSDRM_FIRST`), turns the bottom one's backlight off, sets
+`HOME=/data/home`, and takes the panels back when the script exits.
+`handheld/bananaos/itch.io.sh` is ours; the app folder sits beside it as
+`roms/ports/zitch` (it holds no `.sh`, so the menu doesn't list it). The
+script keeps config (the login, butler's database) and
+the cover cache under `/data/home/zitch`, which a redeploy leaves alone,
+installs games to `/data/home/zitch/games` (`ZITCH_INSTALL_DIR`),
+reads extra flags from an `args` file, logs to `zitch.log` in the app
+folder, and exports the RG DS pad's map from SDL_GameControllerDB. The
+device tree puts the A label on `BTN_EAST`, so that map already names
+buttons by their labels.
+
+A home-row tile that starts on one press needs an `[app]` line in
+BananaOS's read-only `rnds/systems.cfg`, so zitch stays in Ports until
+BananaOS has one for it.
+
+The panels are two SDL displays, and zitch uses both: the interface is on
+the bottom one, which has the touchscreen, and the top one shows the logo
+in a window of its own, drawn only when its content changes (`Second` in
+`host_sdl.rs`). zitch lights the bottom panel by removing
+`/run/banana/panel-off` and setting the backlight's `bl_power`; `bananad`
+keeps the panel that file names dark across a wake. A LÖVE or Linux game
+draws on the top panel, and the bottom one is dark while it runs. SDL's
+finger events reach the interface as egui touches, with the first finger
+as the pointer.
+
+```
+make bananaos-deploy HANDHELD=root@<ip>   # copy the stage, libmodplug, itch.io.sh and its art (media/box) into roms/ports
+make bananaos-shot HANDHELD=root@<ip>     # deploy, launch from the menu, fetch /tmp/zitch-bananaos.png
+```
+
+Close zitch before a deploy: its binary and butler's can't be replaced
+while they run ("Text file busy"). ssh is dropbear without an
+sftp-server, so the targets use `scp -O`. Writing a path to
+`/run/banana/launch` makes the menu (`banana-ui`) start it as if it was
+picked, which is how `bananaos-shot` launches zitch; the menu's own log is
+`/data/banana/logs/banana-ui.log`.
+
+BananaOS has no LÖVE, so the bundled one is used, and it needs
+`libmodplug.so.1`, which muOS has and BananaOS doesn't. `bananaos-deploy`
+puts Debian's arm64 build (pinned by SHA-256, public domain) in the app's
+`libs/`.
+
+`bananaos.rs` detects the firmware by `NAME=BananaOS` in `/etc/os-release`
+and `run-port` being there. Its systems come from the menu's
+`/run/banana/systems.conf` (the image's list with the card's merged over
+it): each section's `run` line is the launcher, e.g.
+`/usr/libexec/banana/run-retroarch gpsp %ROM%`, and a ROM is started the
+way `banana-ui` starts it: `%ROM%` and `%SYSTEM%` filled in,
+`BANANA_ROM` and `BANANA_SYSTEM` set, `banana-perf` set to the section's
+governor first and back to `performance` (the port's) after, and
+`run-port`'s and our environment (pad map, `SDL_KMSDRM_FIRST`, XDG dirs,
+`HOME`) taken out. The launchers read the user's choices themselves:
+BananaFront or RetroArch, the core per system, the DS emulator per game.
+The bottom panel is lit while the game runs, as DS games draw on both.
+The menu's DRM lease and Pokémon companion sockets aren't passed on, so
+the DS emulators run without the companion overlay.
+
+Under KMSDRM only the DRM master can flip frames onto a panel, and zitch's
+window stays open behind a game, so a game's SDL got `EACCES` on every
+page flip. On BananaOS (`Firmware::hands_over_display`) zitch drops
+master for the length of a launch (`handheld::hand_over()` returns a
+`Handover`, `display.rs`), once the user has picked what to run: the game's SDL opens the card while there is
+no master and becomes it, and zitch sets master again just before it
+draws, once the game has exited. What a game leaves on the panels
+varies: LÖVE's SDL puts back the framebuffer it found, but RetroArch
+leaves the CRTCs with none, and a page flip onto a CRTC without a
+framebuffer fails with `EBUSY` for good. So the CRTCs (framebuffer,
+mode, connectors) are read before the handover, and any that changed are
+set again after it, through the `drm` crate (a Linux-only dependency).

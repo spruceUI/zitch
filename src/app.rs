@@ -1692,10 +1692,11 @@ impl App {
         sections.extend(self.section(|_| "Recently played".into(), played));
 
         // The owned library, one row per kind of thing.
+        let owned = self.owned_ids();
         for kind in Kind::ALL {
-            let games: Vec<i64> = self
-                .owned_ids()
-                .into_iter()
+            let games: Vec<i64> = owned
+                .iter()
+                .copied()
                 .filter(|id| self.catalog.get(id).is_some_and(|g| kind.matches(g)))
                 .collect();
             sections.extend(self.section(|n| format!("{} · {n}", kind.label()), games));
@@ -3429,7 +3430,9 @@ impl App {
             self.input_mode = InputMode::Gamepad;
         } else if keys {
             self.input_mode = InputMode::Keyboard;
-        } else if touches {
+        } else if touches && !self.handheld {
+            // A handheld's buttons stay in reach of a hand on its screen,
+            // so their hints stay up.
             self.input_mode = InputMode::Touch;
         } else if pad.connected && !self.input_seen {
             // A handheld has a controller before it has a first press.
@@ -3456,6 +3459,11 @@ impl App {
         let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(screen));
         inner.set_clip_rect(screen);
         self.draw(&mut inner);
+    }
+
+    /// Draws the device's second screen.
+    pub fn update_second(&mut self, ui: &mut egui::Ui) {
+        ui::second_screen(ui, &self.glyphs);
     }
 
     pub fn on_close(&mut self) {
@@ -3494,9 +3502,15 @@ impl App {
             screen.size() * ui.ctx().pixels_per_point()
         };
         crate::device_info::set_resolution(pixels.x, pixels.y);
-        let policy = crate::images::Policy::for_screen(screen.height(), self.low_spec);
+        let mut policy = crate::images::Policy::for_screen(screen.height(), self.low_spec);
         self.handheld = policy.low_spec;
         let m = ui::Metrics::for_screen(screen, self.handheld);
+        if policy.low_spec {
+            // A handheld's tiles get thumbs at the size they are drawn, up
+            // to the desktop's width.
+            let drawn = (m.tile_width * pixels.x / screen.width()).round() as u32;
+            policy.thumb_width = drawn.min(crate::images::Policy::DESKTOP_THUMB_WIDTH);
+        }
         self.covers.set_policy(policy);
         if self.input_mode != InputMode::Touch
             && (self.owned.get().is_some() || self.login.is_some())

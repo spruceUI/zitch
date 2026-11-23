@@ -43,6 +43,20 @@ struct FrameStats {
     input: u32,
     /// Who asked for each pass, by where the request was made.
     causes: std::collections::BTreeMap<String, u32>,
+    /// Time in the interface, tessellating, painting and flipping.
+    ui: Duration,
+    tessellate: Duration,
+    paint: Duration,
+    swap: Duration,
+    /// Waiting for the GPU to finish what a frame painted.
+    gpu: Duration,
+    /// Meshes and vertices painted.
+    meshes: usize,
+    vertices: usize,
+    /// The longest drawn frame, start to flip.
+    longest: Duration,
+    /// Draws of the second screen.
+    second: u32,
 }
 
 impl FrameStats {
@@ -54,6 +68,15 @@ impl FrameStats {
             polls: 0,
             input: 0,
             causes: Default::default(),
+            ui: Duration::ZERO,
+            tessellate: Duration::ZERO,
+            paint: Duration::ZERO,
+            swap: Duration::ZERO,
+            gpu: Duration::ZERO,
+            meshes: 0,
+            vertices: 0,
+            longest: Duration::ZERO,
+            second: 0,
         }
     }
 
@@ -67,12 +90,22 @@ impl FrameStats {
             .iter()
             .map(|(cause, count)| format!("{cause} x{count}"))
             .collect();
+        let per = |total: Duration, count: u32| total.as_secs_f32() * 1000.0 / count.max(1) as f32;
         log::info!(
-            "frames: {:.1}/s drawn, {:.1}/s passes, {:.1}/s polls, {} with input; asked by: {}",
+            "frames: {:.1}/s drawn, {:.1}/s passes, {:.1}/s polls, {} with input; ms each: ui {:.1}, tessellate {:.1}, paint {:.1}, gpu {:.1}, swap {:.1}, longest {:.1}; {} meshes, {} vertices a frame; second screen drawn {}; asked by: {}",
             self.drawn as f32 / secs,
             self.passes as f32 / secs,
             self.polls as f32 / secs,
             self.input,
+            per(self.ui, self.passes),
+            per(self.tessellate, self.drawn),
+            per(self.paint, self.drawn),
+            per(self.gpu, self.drawn),
+            per(self.swap, self.drawn),
+            self.longest.as_secs_f32() * 1000.0,
+            self.meshes / self.drawn.max(1) as usize,
+            self.vertices / self.drawn.max(1) as usize,
+            self.second,
             if causes.is_empty() {
                 "nothing".to_string()
             } else {
@@ -130,6 +163,53 @@ impl Wake {
     }
 }
 
+/// A handheld's second screen: its own window, drawn only when its
+/// interface asks.
+struct Second {
+    window: sdl2::video::Window,
+    /// Frames still owed whatever the interface asks.
+    owed: u8,
+    /// When its interface next wants drawing.
+    due: Option<Instant>,
+}
+
+impl Second {
+    /// SDL remakes a window's surface at its first swap and loses that
+    /// frame, so a fresh screen is drawn more than once.
+    const FRESH: u8 = 3;
+
+    fn id() -> egui::ViewportId {
+        egui::ViewportId::from_hash_of("second screen")
+    }
+
+    /// Opens it on a display.
+    fn open(video: &sdl2::VideoSubsystem, display: i32) -> Option<Self> {
+        let bounds = video
+            .display_bounds(display)
+            .inspect_err(|e| log::warn!("second screen: {e}"))
+            .ok()?;
+        let mut builder = video.window("zitch", bounds.width(), bounds.height());
+        builder
+            .opengl()
+            .position(bounds.x(), bounds.y())
+            .fullscreen_desktop();
+        let window = builder
+            .build()
+            .inspect_err(|e| log::warn!("second screen: {e}"))
+            .ok()?;
+        log::info!("second screen: {}x{}", bounds.width(), bounds.height());
+        Some(Self {
+            window,
+            owed: Self::FRESH,
+            due: None,
+        })
+    }
+
+    fn wants_drawing(&self) -> bool {
+        self.owed > 0 || self.due.is_some_and(|due| due <= Instant::now())
+    }
+}
+
 /// Runs the interface until the window closes.
 pub fn run(
     backend: Backend,
@@ -139,6 +219,8 @@ pub fn run(
     shot: Option<Shot>,
     window: Window,
 ) -> Result<()> {
+    // Touches arrive as touches, placed by `Input`, not as SDL's mouse.
+    sdl2::hint::set("SDL_TOUCH_MOUSE_EVENTS", "0");
     let sdl = sdl2::init().map_err(|e| anyhow!("initialising SDL: {e}"))?;
     let video = sdl.video().map_err(|e| anyhow!("SDL video: {e}"))?;
     let controllers = sdl
@@ -152,8 +234,19 @@ pub fn run(
         attr.set_double_buffer(true);
         attr.set_depth_size(0);
     }
+    // A handheld with two screens has the interface on the second display,
+    // the one with the touchscreen, and the logo on the first.
+    let touch_display = (window.fullscreen
+        && video.num_video_displays().unwrap_or(0) >= 2
+        && crate::handheld::firmware().is_some_and(|f| f.second_screen()))
+    .then(|| video.display_bounds(1).ok())
+    .flatten();
     let mut builder = video.window("zitch", window.size.0 as u32, window.size.1 as u32);
-    builder.opengl().position_centered();
+    builder.opengl();
+    match touch_display {
+        Some(bounds) => builder.position(bounds.x(), bounds.y()),
+        None => builder.position_centered(),
+    };
     if window.fullscreen {
         builder.fullscreen_desktop();
     }
@@ -172,11 +265,30 @@ pub fn run(
             video.gl_get_proc_address(name) as *const _
         })
     };
+    let (renderer, version) = {
+        use egui_glow::glow::{self, HasContext as _};
+        unsafe {
+            (
+                gl.get_parameter_string(glow::RENDERER),
+                gl.get_parameter_string(glow::VERSION),
+            )
+        }
+    };
+    if window.frame_stats {
+        log::info!("gl: {renderer} | {version}");
+    }
     let mut painter = egui_glow::Painter::new(Arc::new(gl), "", None, false)
         .map_err(|e| anyhow!("setting up the egui painter: {e}"))?;
     video.text_input().start();
 
     let ctx = egui::Context::default();
+    let mut second = touch_display.and_then(|_| Second::open(&video, 0));
+    // The second screen is a window of its own, not one inside the first.
+    ctx.set_embed_viewports(second.is_none());
+    if slow_small_triangles(&renderer, &version) {
+        log::info!("{renderer} on {version} is slow with small triangles; edge smoothing is off");
+        ctx.tessellation_options_mut(|o| o.feathering = false);
+    }
     // The backend and the cover loader wake the frame loop through `wake`;
     // a delayed request is served by the loop's own timeout.
     let wake = Arc::new(Wake::default());
@@ -272,7 +384,7 @@ pub fn run(
                         let _ = pad_tx.send(action);
                     }
                 }
-                other => input.translate(other, to_points),
+                other => input.translate(other, to_points, egui::vec2(pw as f32, ph as f32) / ppp),
             }
         }
         for direction in pads.repeat() {
@@ -301,11 +413,21 @@ pub fn run(
             focused: true,
             ..Default::default()
         };
+        let frame_started = Instant::now();
         let output = ctx.run_ui(raw, |ui| {
             app.update_logic(ui.ctx());
             app.update_ui(ui);
+            if second.is_some() {
+                // Keeps the second screen's state alive between its draws.
+                ui.ctx().show_viewport_deferred(
+                    Second::id(),
+                    egui::ViewportBuilder::default(),
+                    |_, _| {},
+                );
+            }
         });
         if let Some(stats) = &mut stats {
+            stats.ui += frame_started.elapsed();
             for cause in ctx.repaint_causes() {
                 let file = cause.file.rsplit('/').next().unwrap_or(cause.file);
                 *stats
@@ -350,6 +472,13 @@ pub fn run(
                 }
             }
         }
+        if let Some(second) = &mut second
+            && let Some(out) = viewport_output.get(&Second::id())
+            && let Some(due) = Instant::now().checked_add(out.repaint_delay)
+        {
+            second.due = Some(second.due.map_or(due, |at| at.min(due)));
+            wait = wait.min(out.repaint_delay);
+        }
         for command in platform_output.commands {
             if let egui::OutputCommand::OpenUrl(url) = command
                 && let Err(error) = open::that_detached(&url.url)
@@ -357,7 +486,8 @@ pub fn run(
                 log::warn!("opening {}: {error}", url.url);
             }
         }
-        if hidden && !close {
+        // Handed over, the screen is a game's and a flip would fail.
+        if (hidden || crate::handheld::handed_over()) && !close {
             // Nothing is drawn, but egui's textures move on (the font
             // atlas grows, covers arrive) and the painter has to follow or
             // the next visible frame draws with stale ones.
@@ -371,13 +501,21 @@ pub fn run(
             }
             continue;
         }
+        let tessellate_started = Instant::now();
         let primitives = ctx.tessellate(shapes, pixels_per_point);
+        if let Some(stats) = &mut stats {
+            stats.tessellate += tessellate_started.elapsed();
+        }
         if std::mem::take(&mut scrub) {
+            if let Some(second) = &mut second {
+                second.owed = Second::FRESH;
+            }
             for _ in 0..2 {
                 painter.clear([pw, ph], SCRUB_COLOR);
                 sdl_window.gl_swap_window();
             }
         }
+        let paint_started = Instant::now();
         painter.clear([pw, ph], [0.0, 0.0, 0.0, 1.0]);
         painter.paint_and_update_textures(
             [pw, ph],
@@ -385,6 +523,22 @@ pub fn run(
             &primitives,
             &mut textures_delta,
         );
+        if let Some(stats) = &mut stats {
+            stats.paint += paint_started.elapsed();
+            let gpu_started = Instant::now();
+            unsafe {
+                egui_glow::glow::HasContext::finish(&**painter.gl());
+            }
+            stats.gpu += gpu_started.elapsed();
+            stats.meshes += primitives.len();
+            stats.vertices += primitives
+                .iter()
+                .map(|p| match &p.primitive {
+                    egui::epaint::Primitive::Mesh(mesh) => mesh.vertices.len(),
+                    egui::epaint::Primitive::Callback(_) => 0,
+                })
+                .sum::<usize>();
+        }
         for data in shots.drain(..) {
             let image = painter.read_screen_rgba([pw, ph]);
             input.events.push(egui::Event::Screenshot {
@@ -394,9 +548,72 @@ pub fn run(
             });
             wait = Duration::ZERO;
         }
+        let swap_started = Instant::now();
         sdl_window.gl_swap_window();
         if let Some(stats) = &mut stats {
             stats.drawn += 1;
+            stats.swap += swap_started.elapsed();
+            stats.longest = stats.longest.max(frame_started.elapsed());
+        }
+        if let Some(second) = second.as_mut().filter(|s| s.wants_drawing()) {
+            second.owed = second.owed.saturating_sub(1);
+            let (w, h) = second.window.drawable_size();
+            let screen = egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w as f32, h as f32) / native_ppp,
+            );
+            let info = |parent| egui::ViewportInfo {
+                parent,
+                native_pixels_per_point: Some(native_ppp),
+                inner_rect: Some(screen),
+                outer_rect: Some(screen),
+                focused: Some(false),
+                fullscreen: Some(true),
+                ..Default::default()
+            };
+            let raw = egui::RawInput {
+                viewport_id: Second::id(),
+                viewports: [
+                    (egui::ViewportId::ROOT, info(None)),
+                    (Second::id(), info(Some(egui::ViewportId::ROOT))),
+                ]
+                .into_iter()
+                .collect(),
+                screen_rect: Some(screen),
+                max_texture_side: Some(painter.max_texture_side()),
+                time: Some(started.elapsed().as_secs_f64()),
+                focused: false,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| app.update_second(ui));
+            second.due = output
+                .viewport_output
+                .get(&Second::id())
+                .and_then(|out| Instant::now().checked_add(out.repaint_delay));
+            let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
+            if let Err(error) = second.window.gl_make_current(&gl_context) {
+                log::warn!("second screen: {error}");
+            } else {
+                painter.clear([w, h], [0.0, 0.0, 0.0, 1.0]);
+                painter.paint_and_update_textures(
+                    [w, h],
+                    output.pixels_per_point,
+                    &primitives,
+                    &mut output.textures_delta,
+                );
+                second.window.gl_swap_window();
+                if let Some(stats) = &mut stats {
+                    stats.second += 1;
+                }
+            }
+            if let Err(error) = sdl_window.gl_make_current(&gl_context) {
+                log::warn!("back to the first screen: {error}");
+            }
+            if second.owed > 0 {
+                wait = Duration::ZERO;
+            } else if let Some(due) = second.due {
+                wait = wait.min(due.saturating_duration_since(Instant::now()));
+            }
         }
         if close {
             break;
@@ -407,17 +624,118 @@ pub fn run(
     Ok(())
 }
 
-/// Keyboard and mouse state between frames, as egui events.
+/// Mesa 25.0 and 25.1 sort triangles into bins too big for a Mali with
+/// two tiler levels (G31, G52 r1), and each small triangle costs a bin's
+/// worth of tiles. Smoothed edges are most of our small triangles.
+fn slow_small_triangles(renderer: &str, version: &str) -> bool {
+    let two_levels = ["Mali-G31", "Mali-G52 r1"]
+        .iter()
+        .any(|gpu| renderer.contains(gpu));
+    let mesa = version.split_once("Mesa ").map_or("", |(_, mesa)| mesa);
+    renderer.contains("Panfrost")
+        && two_levels
+        && (mesa.starts_with("25.0.") || mesa.starts_with("25.1."))
+}
+
+/// Keyboard, mouse and touch state between frames, as egui events.
 #[derive(Default)]
 struct Input {
     events: Vec<egui::Event>,
     modifiers: egui::Modifiers,
     pointer: egui::Pos2,
+    /// The finger that is also the pointer.
+    finger: Option<i64>,
 }
 
 impl Input {
-    fn translate(&mut self, event: Event, to_points: f32) {
+    /// A touch, and the pointer events egui's own hosts add for the first
+    /// finger down.
+    fn touch(
+        &mut self,
+        device: i64,
+        finger: i64,
+        phase: egui::TouchPhase,
+        pos: egui::Pos2,
+        force: f32,
+    ) {
+        self.events.push(egui::Event::Touch {
+            device_id: egui::TouchDeviceId(device as u64),
+            id: egui::TouchId(finger as u64),
+            phase,
+            pos,
+            force: Some(force),
+        });
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        match phase {
+            egui::TouchPhase::Start if self.finger.is_none() => {
+                self.finger = Some(finger);
+                self.pointer = pos;
+                self.events.push(egui::Event::PointerMoved(pos));
+                self.events.push(button(true));
+            }
+            egui::TouchPhase::Move if self.finger == Some(finger) => {
+                self.pointer = pos;
+                self.events.push(egui::Event::PointerMoved(pos));
+            }
+            egui::TouchPhase::End | egui::TouchPhase::Cancel if self.finger == Some(finger) => {
+                self.finger = None;
+                self.events.push(button(false));
+                self.events.push(egui::Event::PointerGone);
+            }
+            _ => {}
+        }
+    }
+
+    /// `screen` is the window's size in points.
+    fn translate(&mut self, event: Event, to_points: f32, screen: egui::Vec2) {
         match event {
+            Event::FingerDown {
+                touch_id,
+                finger_id,
+                x,
+                y,
+                pressure,
+                ..
+            } => self.touch(
+                touch_id,
+                finger_id,
+                egui::TouchPhase::Start,
+                egui::pos2(x * screen.x, y * screen.y),
+                pressure,
+            ),
+            Event::FingerMotion {
+                touch_id,
+                finger_id,
+                x,
+                y,
+                pressure,
+                ..
+            } => self.touch(
+                touch_id,
+                finger_id,
+                egui::TouchPhase::Move,
+                egui::pos2(x * screen.x, y * screen.y),
+                pressure,
+            ),
+            Event::FingerUp {
+                touch_id,
+                finger_id,
+                x,
+                y,
+                pressure,
+                ..
+            } => self.touch(
+                touch_id,
+                finger_id,
+                egui::TouchPhase::End,
+                egui::pos2(x * screen.x, y * screen.y),
+                pressure,
+            ),
             Event::KeyDown {
                 keycode: Some(keycode),
                 keymod,
@@ -670,5 +988,31 @@ impl Pads {
             moves.extend(self.triggers.update(self.left_trigger, self.right_trigger));
         }
         moves
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slow_small_triangles;
+
+    #[test]
+    fn smoothing_goes_off_only_on_the_slow_mesa() {
+        let g52 = "Mali-G52 r1 (Panfrost)";
+        assert!(slow_small_triangles(g52, "OpenGL ES 3.1 Mesa 25.0.7"));
+        assert!(slow_small_triangles(g52, "OpenGL ES 3.1 Mesa 25.1.3"));
+        assert!(slow_small_triangles(
+            "Mali-G31 (Panfrost)",
+            "OpenGL ES 3.1 Mesa 25.0.7"
+        ));
+        assert!(!slow_small_triangles(g52, "OpenGL ES 3.1 Mesa 25.2.0"));
+        assert!(!slow_small_triangles(g52, "OpenGL ES 3.1 Mesa 24.3.4"));
+        assert!(!slow_small_triangles(
+            "Mali-G610 (Panfrost)",
+            "OpenGL ES 3.1 Mesa 25.0.7"
+        ));
+        assert!(!slow_small_triangles(
+            "Mali-G31",
+            "OpenGL ES 3.2 v1.r16p0-01rel0.2b9c7c5d0f2b3a5c7e8d9f0a1b2c3d4e"
+        ));
     }
 }

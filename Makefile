@@ -1,4 +1,4 @@
-.PHONY: handheld-host build release run run-verbose run-handheld run-tv shot shots shots-baseline shots-check check fmt clean help sync-butler handheld handheld-sysroot handheld-deploy handheld-shot handheld-love handheld-glyph handheld-gl4es handheld-stage handheld-muxapp handheld-port handheld-port-install handheld-sdl-procs spruce-icon spruce-deploy spruce-shot spruce-app run-sdl shim-check
+.PHONY: handheld-host build release run run-verbose run-handheld run-tv shot shots shots-baseline shots-check check fmt clean help sync-butler handheld handheld-sysroot handheld-deploy handheld-shot handheld-love handheld-glyph handheld-gl4es handheld-stage handheld-muxapp handheld-port handheld-port-install handheld-sdl-procs spruce-icon spruce-deploy spruce-shot spruce-app bananaos-deploy bananaos-shot run-sdl shim-check
 
 # Extra flags for the app, e.g. make run ARGS="--api-key-file ~/.itch-key"
 ARGS ?=
@@ -39,6 +39,8 @@ help:
 	@echo "make spruce-deploy    copy it into the spruceOS App folder over ssh (HANDHELD=<host>)"
 	@echo "make spruce-shot      run it on a spruceOS device from its menu and fetch a screenshot"
 	@echo "make spruce-app       package it as target/zitch-spruce.zip, a spruceOS app folder"
+	@echo "make bananaos-deploy  copy it into BananaOS's Ports over ssh (HANDHELD=root@<ip>)"
+	@echo "make bananaos-shot    run it on a BananaOS device from its menu and fetch a screenshot"
 	@echo "make run-sdl      the SDL host on the desktop"
 	@echo
 	@echo "APP picks the config dir under ~/.config (default $(APP)):"
@@ -118,8 +120,6 @@ handheld-host:
 HANDHELD_TARGET = aarch64-unknown-linux-gnu
 HANDHELD_APP = /mnt/mmc/MUOS/application/zitch
 SYSROOT = target/handheld-sysroot/lib
-# The user-local rustup toolchain that carries the aarch64 std.
-CARGO_CROSS ?= $(HOME)/.cargo/bin/cargo +stable
 # Routes a game's statically linked SDL2 into the firmware's; see handheld/README.md.
 SDL_SHIM = target/$(HANDHELD_TARGET)/release/libzitch-sdl.so
 
@@ -141,7 +141,7 @@ handheld-sysroot: handheld-host
 	echo 'GROUP ( libc.so.6 libc_nonshared.a AS_NEEDED ( ld-linux-aarch64.so.1 ) )' >$(SYSROOT)/libc.so
 
 handheld:
-	$(CARGO_CROSS) build --release --target $(HANDHELD_TARGET) --no-default-features --features sdl-host
+	cargo build --release --target $(HANDHELD_TARGET) --no-default-features --features sdl-host
 	aarch64-linux-gnu-gcc -shared -fPIC -O2 -Wall -o $(SDL_SHIM) handheld/sdl-dynapi.c -ldl
 	@ls -lh target/$(HANDHELD_TARGET)/release/zitch | awk '{print "target/$(HANDHELD_TARGET)/release/zitch: " $$5}'
 
@@ -343,6 +343,64 @@ spruce-app: handheld-stage $(SPRUCE_ICON)
 	chmod +x target/spruce-app/zitch/launch.sh
 	cd target/spruce-app && zip -rq ../zitch-spruce.zip zitch
 	@ls -lh $(SPRUCE_ZIP) | awk '{print "$(SPRUCE_ZIP): " $$5}'
+
+# --- BananaOS ----------------------------------------------------------------
+# The same binary: BananaOS's glibc (2.41) and SDL2 (2.32) are newer than
+# the muOS sysroot's. Every script in roms/ports is a Ports entry, run by
+# /usr/libexec/banana/run-port, which hands it the top screen; the app
+# folder sits beside it.
+BANANA_PORTS = /data/roms/ports
+BANANA_APP = $(BANANA_PORTS)/zitch
+BANANA_SCRIPT = itch.io.sh
+BANANA_DIR = handheld/bananaos
+# dropbear has no sftp-server, so scp speaks the legacy protocol.
+BANANA_SCP = scp -O -q
+
+# LÖVE's libmodplug, which muOS has and BananaOS doesn't: Debian's arm64
+# build (glibc 2.29 at most, needs only libstdc++), put in LÖVE's libs.
+# Public domain.
+MODPLUG_DEB_URL = https://deb.debian.org/debian/pool/main/libm/libmodplug/libmodplug1_0.8.9.0-3_arm64.deb
+MODPLUG_DEB_SHA256 = 31562caee099234947a228d6392156495b10f4b1960182e419554fe58ee50402
+HANDHELD_MODPLUG ?= target/handheld-modplug
+$(HANDHELD_MODPLUG)/libmodplug.so.1:
+	rm -rf $(HANDHELD_MODPLUG)
+	mkdir -p $(HANDHELD_MODPLUG)/deb
+	curl -sSfL -o $(HANDHELD_MODPLUG)/deb/modplug.deb $(MODPLUG_DEB_URL)
+	echo "$(MODPLUG_DEB_SHA256)  $(HANDHELD_MODPLUG)/deb/modplug.deb" | sha256sum -c --quiet \
+		|| { echo "error: $(MODPLUG_DEB_URL) does not match MODPLUG_DEB_SHA256." >&2; rm -rf $(HANDHELD_MODPLUG); exit 1; }
+	cd $(HANDHELD_MODPLUG)/deb && ar x modplug.deb data.tar.xz && tar -xJf data.tar.xz ./usr/lib/aarch64-linux-gnu/libmodplug.so.1.0.0
+	cp $(HANDHELD_MODPLUG)/deb/usr/lib/aarch64-linux-gnu/libmodplug.so.1.0.0 $(HANDHELD_MODPLUG)/libmodplug.so.1
+	rm -rf $(HANDHELD_MODPLUG)/deb
+
+# The entry's art on the Ports shelf: the menu reads media/box/<name>.png
+# beside the script. The glyph in white on itch.io red.
+BANANA_BOX = target/zitch-bananaos-box.png
+$(BANANA_BOX): handheld/glyph.svg
+	sed 's|fill="#000"|fill="#fff"|' $< | rsvg-convert -w 1024 -h 1024 \
+		| magick png:- -trim +repage -resize 360x360 -background '#fa5c5c' -gravity center -extent 512x512 $@
+
+# Uploads into a fresh directory and swaps it in, so a running zitch (and
+# its butler) keeps the files it has open instead of failing the copy with
+# "Text file busy"; it runs the old build until restarted. The log and the
+# args file aren't the stage's and move across.
+bananaos-deploy: handheld-host handheld-stage $(HANDHELD_MODPLUG)/libmodplug.so.1 $(BANANA_BOX)
+	ssh $(HANDHELD) 'rm -rf $(BANANA_APP).new && mkdir -p $(BANANA_APP) $(BANANA_APP).new $(BANANA_PORTS)/media/box'
+	$(BANANA_SCP) -r $(STAGE)/* $(HANDHELD):$(BANANA_APP).new/
+	$(BANANA_SCP) $(HANDHELD_MODPLUG)/libmodplug.so.1 $(HANDHELD):$(BANANA_APP).new/libs/
+	ssh $(HANDHELD) 'for f in zitch.log args; do [ -e $(BANANA_APP)/$$f ] && cp -p $(BANANA_APP)/$$f $(BANANA_APP).new/; done; \
+		mv $(BANANA_APP) $(BANANA_APP).old && mv $(BANANA_APP).new $(BANANA_APP) && rm -rf $(BANANA_APP).old || exit 1; \
+		pidof zitch >/dev/null && echo "zitch is running the old build until restarted" || true'
+	$(BANANA_SCP) $(BANANA_DIR)/$(BANANA_SCRIPT) $(HANDHELD):$(BANANA_PORTS)/
+	$(BANANA_SCP) $(BANANA_BOX) $(HANDHELD):$(BANANA_PORTS)/media/box/$(basename $(BANANA_SCRIPT)).png
+
+# Launch it the way a menu pick does: banana-ui starts the game whose path
+# is written to /run/banana/launch (its hook for testing over ssh); fetch
+# the screenshot to /tmp/zitch-bananaos.png.
+BANANA_LAUNCH = pidof banana-ui >/dev/null || { echo "the BananaOS menu is not running"; exit 1; }; echo $(BANANA_PORTS)/$(BANANA_SCRIPT) > /run/banana/launch
+bananaos-shot: bananaos-deploy
+	echo "--screenshot /tmp/zitch.png $(ARGS)" | ssh $(HANDHELD) '$(call SHOT_RUN,$(BANANA_LAUNCH),$(BANANA_APP))'
+	$(BANANA_SCP) $(HANDHELD):/tmp/zitch.png /tmp/zitch-bananaos.png
+	@echo /tmp/zitch-bananaos.png
 
 # SDL2's jump table order on Linux, which the shim checks a game's stubs
 # against and uses to name the slots that have none.
