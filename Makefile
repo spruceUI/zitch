@@ -1,4 +1,4 @@
-.PHONY: handheld-host build release run run-verbose run-handheld run-tv shot shots shots-baseline shots-check check fmt clean help sync-butler handheld handheld-sysroot handheld-deploy handheld-shot handheld-love handheld-glyph handheld-gl4es handheld-stage handheld-muxapp handheld-port handheld-port-install handheld-sdl-procs spruce-icon spruce-deploy spruce-shot spruce-app bananaos-deploy bananaos-shot run-sdl shim-check
+.PHONY: cover-icons handheld-host build release run run-verbose run-handheld run-tv shot shots shots-baseline shots-check check fmt clean help sync-butler handheld handheld-sysroot handheld-deploy handheld-shot handheld-love handheld-glyph handheld-gl4es handheld-stage handheld-muxapp handheld-port handheld-port-install handheld-sdl-procs spruce-icon spruce-deploy spruce-shot spruce-app bananaos-deploy bananaos-shot run-sdl shim-check
 
 # Extra flags for the app, e.g. make run ARGS="--api-key-file ~/.itch-key"
 ARGS ?=
@@ -26,7 +26,8 @@ help:
 	@echo "make check        formatting, lints and tests, as CI runs them"
 	@echo "make clean        remove build output"
 	@echo "make sync-butler  regenerate src/butlerd/types.rs from \$$BUTLER_DIR ($(BUTLER_DIR))"
-	@echo "make handheld     cross-compile the SDL host for muOS handhelds (make handheld-sysroot once first; see handheld/README.md)"
+	@echo "make cover-icons  rebuild assets/fonts/itch-covers.ttf from itch-covers.json, needs toiconfont"
+	@echo "make handheld     cross-compile the SDL host for arm64 Linux handhelds (make handheld-sysroot once first; see handheld/README.md)"
 	@echo "make handheld-gl4es   cross-compile gl4es, the libGL Linux builds get on the device"
 	@echo "make handheld-deploy  copy it into the muOS Applications menu over ssh (HANDHELD=root@<ip>)"
 	@echo "make handheld-shot    run it on the device headlessly and fetch a screenshot (HANDHELD=root@<ip>)"
@@ -106,6 +107,11 @@ fmt:
 sync-butler:
 	cd $(BUTLER_DIR) && go run ./butlerd/generous rust $(CURDIR)/src/butlerd/types.rs
 	rustfmt src/butlerd/types.rs
+
+# itch.io's cover-* icons, in IcoMoon's selection.json format.
+# Needs https://github.com/leafo/toiconfont
+cover-icons:
+	toiconfont -in assets/fonts/itch-covers.json -ttf assets/fonts/itch-covers.ttf
 
 clean:
 	cargo clean
@@ -252,7 +258,7 @@ $(HANDHELD_BUTLER)/butler:
 	cd $(HANDHELD_BUTLER) && unzip -oq butler.zip && rm butler.zip
 	chmod +x $(HANDHELD_BUTLER)/butler
 
-# The files both packages carry: the binary, the SDL shim, butler, LÖVE and gl4es.
+# The files every package carries: the binary, the SDL shim, butler, LÖVE and gl4es.
 STAGE = target/handheld-stage
 handheld-stage: handheld $(HANDHELD_BUTLER)/butler $(HANDHELD_LOVE)/love $(HANDHELD_GL4ES)/libGL.so.1
 	rm -rf $(STAGE)

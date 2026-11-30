@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::actions::{Action, Direction, Page, Tab, wrap_step};
-use crate::backend::{Backend, Command, Event};
+use crate::backend::{Backend, Command, Event, SEARCH_LIMIT};
 use crate::battery::Battery;
 use crate::gamepad::Gamepad;
 use crate::glyphs::{Glyph, Glyphs, InputMode};
 use crate::images::CoverLoader;
+use crate::keyboard::{Key, Keyboard};
 use crate::model::{
     Cave, CaveExt, CollectionGames, Download, DownloadProgress, DownloadReason, Game, GameUpdate,
     InstallState, Kind, LaunchFailure, Launched, Loadable, Mark, Profile, Prompt, PromptOrigin,
@@ -24,7 +25,7 @@ use crate::sample;
 use crate::self_update::{self, SelfUpdate};
 use crate::settings::Settings;
 use crate::ui;
-use crate::ui::LoginView;
+use crate::ui::{LoginView, Tiles};
 
 /// How the window presents itself, from the command line.
 pub struct Options {
@@ -59,6 +60,24 @@ pub struct App {
     input_seen: bool,
     /// The focused item while the menu drawer is open.
     menu: Option<usize>,
+    /// The on-screen keyboard, while search is being typed into.
+    keyboard: Option<Keyboard>,
+    /// A second screen is up, with the interface on the one that takes
+    /// touches.
+    second_screen: bool,
+    /// The search that is open, on its page or under the game opened
+    /// from it. The tab it was opened from stays the current one.
+    search: Option<Search>,
+    /// The latest search asked of butler.
+    search_asks: u64,
+    /// Columns the results grid was last drawn with.
+    search_columns: usize,
+    /// The second screen last drew the page, not the logo.
+    second_shows_page: bool,
+    /// When a button, key or finger was last used.
+    last_input: Instant,
+    /// The screens are blank for idleness.
+    screens_off: bool,
     /// Frames of black left to show, once the screen has powered off,
     /// before the window is asked to close. The backend join that follows
     /// the close blocks the last frame on screen, so it must be a black
@@ -140,10 +159,10 @@ pub struct App {
     /// for browsing, and starts at Any.
     rating_filter: RatingFilter,
     query: String,
-    /// Move keyboard focus into the search box on the next frame.
-    focus_search: bool,
-    /// Take keyboard focus out of the search box on the next frame.
-    blur_search: bool,
+    /// Where keyboard focus should go, for the search box to act on.
+    search_focus: SearchFocus,
+    /// The search text box has the keyboard, so nothing else shows focus.
+    typing: bool,
     page: Page,
     /// The sign-in code, while there is nothing to sign in with.
     login: Option<LoginView>,
@@ -281,6 +300,7 @@ pub fn parse_script(text: &str) -> Result<Vec<Step>, String> {
             "types" => Ok(Step::Act(Action::Open(Page::PlayableTypes { row: 0 }))),
             "settings" => Ok(Step::Act(Action::Open(Page::Settings { row: 0 }))),
             "guide" => Ok(Step::Act(Action::Menu)),
+            "search" => Ok(Step::Act(Action::Search)),
             // A stand-in question, to look at the modal without a game that
             // asks one.
             "prompt" => Ok(Step::Act(Action::Answer {
@@ -310,6 +330,12 @@ pub fn parse_script(text: &str) -> Result<Vec<Step>, String> {
 }
 
 impl App {
+    /// How long without input before the screens go blank.
+    const SCREENS_OFF_AFTER: Duration = Duration::from_secs(120);
+    /// How often blank screens have their backlights switched off again.
+    const SCREENS_OFF_CHECK: Duration = Duration::from_secs(60);
+    /// The longest text the on-screen keyboard types.
+    const SEARCH_LENGTH: usize = 40;
     /// Frames the powered-off screen is held before the window closes.
     /// Long enough to paint and to finish a screenshot readback.
     const QUIT_FRAMES: u32 = 3;
@@ -392,8 +418,8 @@ impl App {
             cover_marks: settings.cover_marks,
             rating_filter: RatingFilter::Any,
             query: String::new(),
-            focus_search: false,
-            blur_search: false,
+            search_focus: SearchFocus::Keep,
+            typing: false,
             page: Page::Library,
             login: None,
             qr: None,
@@ -409,6 +435,14 @@ impl App {
             marks: Default::default(),
             reports_path: shot.is_none().then_some(reports_path),
             menu: None,
+            keyboard: None,
+            second_screen: false,
+            search: None,
+            search_asks: 0,
+            search_columns: 4,
+            second_shows_page: false,
+            last_input: Instant::now(),
+            screens_off: false,
             quitting: None,
             actions: Vec::new(),
             rows: ui::Rows::default(),
@@ -441,7 +475,27 @@ impl App {
     fn handle_keys(&mut self, ctx: &egui::Context) {
         use egui::{Key, Modifiers};
         let typing = ctx.memory(|m| m.has_focus(Self::search_id()));
+        self.typing = typing;
+        // Left from the start of the text leaves for the filters.
+        let at_start = typing
+            && egui::TextEdit::load_state(ctx, Self::search_id())
+                .and_then(|state| state.cursor.char_range())
+                .is_none_or(|range| range.primary.index.0 == 0 && range.secondary.index.0 == 0);
+        let last_stop = self.toolbar().1.len().checked_sub(1);
+        // Slash is the pad's X where there is a search, its Y elsewhere.
+        let slash = if matches!(self.page, Page::Library | Page::Search) {
+            Action::Search
+        } else {
+            Action::Secondary
+        };
         ctx.input_mut(|input| {
+            if let Some(last) = last_stop
+                && at_start
+                && input.consume_key(Modifiers::NONE, Key::ArrowLeft)
+            {
+                self.search_focus = SearchFocus::Leave;
+                self.actions.push(Action::FocusToolbar(last));
+            }
             let mut key = |modifiers: Modifiers, key: Key, action: Action| {
                 if input.consume_key(modifiers, key) {
                     self.actions.push(action);
@@ -493,7 +547,7 @@ impl App {
             );
             key(Modifiers::NONE, Key::Enter, Action::Activate);
             key(Modifiers::NONE, Key::Escape, Action::Back);
-            key(Modifiers::NONE, Key::Slash, Action::Search);
+            key(Modifiers::NONE, Key::Slash, slash);
             key(Modifiers::NONE, Key::Q, Action::CycleTab(-1));
             key(Modifiers::NONE, Key::E, Action::CycleTab(1));
         });
@@ -550,11 +604,11 @@ impl App {
             };
             return Some((stop.hint, press));
         }
-        match self.tab {
+        match self.toolbar_tab() {
             Tab::Library | Tab::Collections => {
                 let id = self
-                    .active_rows_ref()
-                    .and_then(|rows| rows.focused_game())
+                    .active_tiles_ref()
+                    .and_then(|tiles| tiles.focused_game())
                     .filter(|id| self.catalog.contains_key(id))?;
                 Some(("Open", Press::Do(Action::Open(Page::game(id)))))
             }
@@ -581,7 +635,7 @@ impl App {
     /// The game `step` places along from `id` in the library row its page
     /// was opened from; none from Downloads or past either end.
     fn game_beside(&self, id: i64, step: i32) -> Option<i64> {
-        self.active_rows_ref()?
+        self.active_tiles_ref()?
             .beside(id, step)
             .filter(|next| self.catalog.contains_key(next))
     }
@@ -623,8 +677,12 @@ impl App {
             .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
     }
 
-    /// The carousel rows the current tab shows, if it has any.
-    fn active_rows(&mut self) -> Option<&mut ui::Rows> {
+    /// The game tiles on screen, if the current tab or the search has
+    /// any.
+    fn active_tiles(&mut self) -> Option<&mut dyn ui::Tiles> {
+        if let Some(search) = &mut self.search {
+            return Some(&mut search.grid);
+        }
         match self.tab {
             Tab::Library => Some(&mut self.rows),
             Tab::Collections => Some(&mut self.collection_rows),
@@ -632,7 +690,10 @@ impl App {
         }
     }
 
-    fn active_rows_ref(&self) -> Option<&ui::Rows> {
+    fn active_tiles_ref(&self) -> Option<&dyn ui::Tiles> {
+        if let Some(search) = &self.search {
+            return Some(&search.grid);
+        }
         match self.tab {
             Tab::Library => Some(&self.rows),
             Tab::Collections => Some(&self.collection_rows),
@@ -646,6 +707,9 @@ impl App {
     fn rows_empty(&self) -> bool {
         let no_tiles =
             |rows: &ui::Rows| rows.sections.iter().all(|s| s.games.is_empty() && !s.more);
+        if let Some(search) = &self.search {
+            return search.matches.is_empty();
+        }
         match self.tab {
             Tab::Library => no_tiles(&self.rows),
             Tab::Collections => no_tiles(&self.collection_rows),
@@ -676,7 +740,7 @@ impl App {
             controls.push(control);
             stops.append(&mut more);
         };
-        match self.tab {
+        match self.toolbar_tab() {
             Tab::Library => {
                 push(playable.0, playable.1);
                 push(rating.0, rating.1);
@@ -758,7 +822,7 @@ impl App {
     /// `stops` there are. With nothing in the list the toolbar is all there
     /// is, so focus rests on it.
     fn toolbar_focus_in(&self, stops: usize, rows_empty: bool) -> Option<usize> {
-        match self.toolbar_focus[tab_slot(self.tab)] {
+        match self.toolbar_focus[tab_slot(self.toolbar_tab())] {
             Some(index) => Some(index.min(stops.saturating_sub(1))),
             None if rows_empty && stops > 0 => Some(0),
             None => None,
@@ -873,6 +937,143 @@ impl App {
             Action::Back => self.report = None,
             _ => {}
         }
+    }
+
+    /// An action while the on-screen keyboard is up.
+    fn apply_in_keyboard(&mut self, action: Action) {
+        let Some(keyboard) = self.keyboard.as_mut() else {
+            return;
+        };
+        let key = match action {
+            Action::MoveFocus(direction) => {
+                keyboard.step(direction);
+                return;
+            }
+            Action::KeyboardKey { row, col } => {
+                keyboard.focus(row, col);
+                keyboard.press();
+                keyboard.focused()
+            }
+            Action::Activate => {
+                keyboard.press();
+                keyboard.focused()
+            }
+            Action::Secondary => Some(Key::Space),
+            Action::CycleTab(_) => Some(Key::Symbols),
+            Action::Menu => Some(Key::Done),
+            // With nothing typed there is nothing to delete, and Back
+            // leaves.
+            Action::Back if self.query.is_empty() => Some(Key::Done),
+            Action::Back => Some(Key::Delete),
+            _ => None,
+        };
+        let before = self.query.len();
+        match key {
+            Some(Key::Char(c)) if before < Self::SEARCH_LENGTH => self.query.push(c),
+            Some(Key::Space) if before < Self::SEARCH_LENGTH => self.query.push(' '),
+            Some(Key::Delete) => {
+                self.query.pop();
+            }
+            Some(Key::Symbols) => keyboard.symbols = !keyboard.symbols,
+            Some(Key::Done) => {
+                self.keyboard = None;
+                self.actions.push(Action::SearchDone);
+            }
+            _ => {}
+        }
+        if self.query.len() != before {
+            self.ask_search();
+        }
+    }
+
+    /// Opens the search page with the keyboard up, keeping what a search
+    /// already open has typed.
+    fn open_search(&mut self) {
+        if self.search.is_none() {
+            self.query.clear();
+        }
+        self.show_search();
+        self.keyboard = Some(Keyboard::default());
+    }
+
+    /// Shows the search page for what is typed.
+    fn show_search(&mut self) {
+        self.search.get_or_insert_default();
+        self.page = Page::Search;
+        self.toolbar_focus[tab_slot(Tab::Library)] = None;
+        self.rebuild_search();
+    }
+
+    /// The text box's text changed: the search page follows it, and
+    /// closes when the box is emptied.
+    fn search_typed(&mut self) {
+        if self.query.trim().is_empty() {
+            if self.search.is_some() {
+                self.close_search();
+            }
+            return;
+        }
+        self.show_search();
+        self.ask_search();
+    }
+
+    /// Asks butler for the games matching what is typed. What the last
+    /// answer found stays up until this one arrives.
+    fn ask_search(&mut self) {
+        self.search_asks += 1;
+        let query = self.query.trim().to_string();
+        if query.is_empty() {
+            if let Some(search) = &mut self.search {
+                search.answered.clear();
+                search.results.clear();
+            }
+            self.rebuild_search();
+            return;
+        }
+        self.backend.send(Command::Search {
+            query,
+            ask: self.search_asks,
+        });
+    }
+
+    /// Back to the tab the search was opened from.
+    fn close_search(&mut self) {
+        self.end_search();
+        self.page = Page::Library;
+        self.toolbar_focus[tab_slot(Tab::Library)] = None;
+        self.follow_rows();
+    }
+
+    /// Drops the search and what was typed. An answer still on its way
+    /// is for an ask that is no longer the latest.
+    fn end_search(&mut self) {
+        self.search = None;
+        self.query.clear();
+        self.search_asks += 1;
+    }
+
+    /// The search results that pass the filters, in butler's order.
+    fn rebuild_search(&mut self) {
+        let Some(mut search) = self.search.take() else {
+            return;
+        };
+        search.matches = search
+            .results
+            .iter()
+            .copied()
+            .filter(|id| self.catalog.get(id).is_some_and(|g| self.passes(g)))
+            .collect();
+        search.filtered = search.results.len() - search.matches.len();
+        // Butler stopped at its limit, so there may be more.
+        let more = search.results.len() >= SEARCH_LIMIT;
+        search.found = match search.matches.len() {
+            0 => String::new(),
+            n if more => format!("{n}+ matches"),
+            1 => "1 match".to_string(),
+            n => format!("{n} matches"),
+        };
+        search.grid.set(&search.matches, self.search_columns);
+        self.search = Some(search);
     }
 
     /// An action while a screenshot fills the screen.
@@ -990,15 +1191,44 @@ impl App {
         }
     }
 
+    /// Search is typed on the on-screen keyboard.
+    fn keyboard_search(&self) -> bool {
+        self.handheld || self.second_screen
+    }
+
+    /// The tab whose toolbar is up: a search has the Library's filters,
+    /// whichever tab it was opened from.
+    fn toolbar_tab(&self) -> Tab {
+        if self.search.is_some() {
+            Tab::Library
+        } else {
+            self.tab
+        }
+    }
+
+    /// The Library has its text box for searching with a real keyboard.
+    fn search_box_shown(&self) -> bool {
+        matches!(self.page, Page::Library | Page::Search)
+            && self.toolbar_tab() == Tab::Library
+            && !self.handheld
+    }
+
     /// Focus moving on the Library page: among the toolbar stops, down
     /// into the rows and within them.
     fn move_focus_library(&mut self, direction: Direction) {
         let stops = self.toolbar().1.len();
         let rows_empty = self.rows_empty();
-        let at_first_row = match self.tab {
-            Tab::Library => self.rows.row == 0,
-            Tab::Collections => self.collection_rows.row == 0,
-            Tab::Downloads => self.downloads_row_in(&self.download_rows()).0 == 0,
+        // The search box is the stop after the last filter.
+        if direction == Direction::Right
+            && self.search_box_shown()
+            && self.toolbar_focus_in(stops, rows_empty) == Some(stops.saturating_sub(1))
+        {
+            self.search_focus = SearchFocus::EnterNextFrame;
+            return;
+        }
+        let at_first_row = match self.active_tiles_ref() {
+            Some(tiles) => tiles.at_top(),
+            None => self.downloads_row_in(&self.download_rows()).0 == 0,
         };
         let landing = step_toolbar_focus(
             self.toolbar_focus_in(stops, rows_empty),
@@ -1007,24 +1237,20 @@ impl App {
             rows_empty,
             at_first_row,
         );
-        let slot = tab_slot(self.tab);
+        let slot = tab_slot(self.toolbar_tab());
         match landing {
             Landing::Toolbar(index) => self.toolbar_focus[slot] = Some(index),
             Landing::FirstRow => {
                 self.toolbar_focus[slot] = None;
-                match self.active_rows() {
-                    Some(rows) => {
-                        rows.row = 0;
-                        rows.settle_on_game();
-                        rows.follow = true;
-                    }
+                match self.active_tiles() {
+                    Some(tiles) => tiles.focus_top(),
                     None => self.downloads_row = (0, 0),
                 }
             }
             Landing::Rows => {
                 self.toolbar_focus[slot] = None;
-                match self.active_rows() {
-                    Some(rows) => rows.move_focus(direction),
+                match self.active_tiles() {
+                    Some(tiles) => tiles.move_focus(direction),
                     None => {
                         let rows = self.download_rows();
                         self.downloads_row =
@@ -1151,6 +1377,10 @@ impl App {
             self.apply_in_viewer(action);
             return;
         }
+        if self.keyboard.is_some() {
+            self.apply_in_keyboard(action);
+            return;
+        }
         if self.menu.is_some() {
             self.apply_in_menu(action);
             return;
@@ -1165,7 +1395,7 @@ impl App {
         }
         match action {
             Action::MoveFocus(direction) => match self.page {
-                Page::Library => self.move_focus_library(direction),
+                Page::Library | Page::Search => self.move_focus_library(direction),
                 Page::Game { id, button, shot } => {
                     self.move_focus_game(id, button, shot, direction)
                 }
@@ -1201,17 +1431,17 @@ impl App {
                 }
             }
             Action::FocusTile { row, col } => {
-                self.toolbar_focus[tab_slot(self.tab)] = None;
-                if let Some(rows) = self.active_rows() {
-                    rows.focus_tile(row, col);
+                self.toolbar_focus[tab_slot(self.toolbar_tab())] = None;
+                if let Some(tiles) = self.active_tiles() {
+                    tiles.focus_tile(row, col);
                 }
             }
             Action::FocusDownload { row, button } => {
-                self.toolbar_focus[tab_slot(self.tab)] = None;
+                self.toolbar_focus[tab_slot(self.toolbar_tab())] = None;
                 self.downloads_row = (row, button);
             }
             Action::FocusToolbar(index) => {
-                self.toolbar_focus[tab_slot(self.tab)] = Some(index);
+                self.toolbar_focus[tab_slot(self.toolbar_tab())] = Some(index);
             }
             Action::FocusButton(button) => {
                 if let Page::Game { id, .. } = self.page {
@@ -1223,7 +1453,7 @@ impl App {
                 }
             }
             Action::Activate => match self.page {
-                Page::Library => match self.confirm_target() {
+                Page::Library | Page::Search => match self.confirm_target() {
                     Some((_, Press::Do(action))) => self.actions.push(action),
                     Some((hint, Press::Offline)) => self.notify_offline(hint),
                     Some((_, Press::Busy)) | None => {}
@@ -1373,19 +1603,27 @@ impl App {
                 }
             }
             Action::SetTab(tab) => {
+                if self.page == Page::Search {
+                    self.close_search();
+                }
                 if self.page.is_library() {
                     self.tab = tab;
-                    self.blur_search = true;
+                    self.search_focus = SearchFocus::Leave;
                     self.follow_rows();
                 }
             }
             Action::CycleTab(step) => match self.page {
-                Page::Library => self.actions.push(Action::SetTab(self.tab.next(step))),
+                Page::Library | Page::Search => {
+                    if self.page == Page::Search {
+                        self.close_search();
+                    }
+                    self.actions.push(Action::SetTab(self.tab.next(step)))
+                }
                 Page::Game { id, .. } => {
                     if let Some(next) = self.game_beside(id, step) {
                         // The row follows, so Back lands on this game.
-                        if let Some(rows) = self.active_rows() {
-                            rows.focus_game(next);
+                        if let Some(tiles) = self.active_tiles() {
+                            tiles.focus_game(next);
                         }
                         self.actions.push(Action::Open(Page::game(next)));
                     }
@@ -1393,30 +1631,34 @@ impl App {
                 Page::PlayableTypes { .. } | Page::Settings { .. } => {}
             },
             Action::Search => match self.page {
+                Page::Library if self.keyboard_search() => self.open_search(),
+                Page::Search if self.keyboard_search() => self.open_search(),
+                Page::Search => self.search_focus = SearchFocus::Enter,
                 Page::Library if self.tab == Tab::Library && !self.handheld => {
-                    self.focus_search = true;
+                    self.search_focus = SearchFocus::Enter;
                 }
-                Page::Library | Page::PlayableTypes { .. } | Page::Settings { .. } => {}
-                Page::Game { .. } => self.actions.push(Action::ShowQr),
+                Page::Library
+                | Page::Game { .. }
+                | Page::PlayableTypes { .. }
+                | Page::Settings { .. } => {}
             },
             Action::Secondary => match self.page {
-                Page::Library if self.tab != Tab::Downloads => {
+                Page::Library | Page::Search if self.toolbar_tab() != Tab::Downloads => {
                     let stops = self.toolbar().1.len();
                     let rows_empty = self.rows_empty();
-                    let slot = tab_slot(self.tab);
+                    let slot = tab_slot(self.toolbar_tab());
                     if self.toolbar_focus_in(stops, rows_empty).is_none() {
                         self.toolbar_focus[slot] = Some(0);
                     } else if !rows_empty {
                         // Back to the game that had focus, which the rows
                         // kept while the filters had it.
                         self.toolbar_focus[slot] = None;
-                        if let Some(rows) = self.active_rows() {
-                            rows.settle_on_game();
-                            rows.follow = true;
+                        if let Some(tiles) = self.active_tiles() {
+                            tiles.settle();
                         }
                     }
                 }
-                Page::Library => {}
+                Page::Library | Page::Search => {}
                 Page::Game { .. } => self.actions.push(Action::ShowQr),
                 Page::PlayableTypes { row } => {
                     if let Some(t) = crate::playable::type_at_row(row) {
@@ -1445,32 +1687,48 @@ impl App {
                 }
             }
             Action::CloseScreenshot => self.viewer = None,
+            // Only the keyboard has keys to press.
+            Action::KeyboardKey { .. } => {}
             Action::SearchDone => {
-                self.blur_search = true;
+                // Nothing below to move to.
+                if self.typing && self.rows_empty() {
+                    return;
+                }
+                self.search_focus = SearchFocus::Leave;
                 // Search hands control to its results, not back to the
                 // toolbar button that had focus before typing.
                 self.toolbar_focus[tab_slot(Tab::Library)] = None;
                 self.rows.follow = true;
+                if self.query.trim().is_empty() {
+                    if self.search.is_some() {
+                        self.close_search();
+                    }
+                } else if let Some(search) = &mut self.search {
+                    search.grid.follow = true;
+                }
             }
             Action::ClearSearch => {
-                self.blur_search = true;
-                if !self.query.is_empty() {
-                    self.query.clear();
-                    self.rebuild_sections();
+                self.search_focus = SearchFocus::Leave;
+                if self.search.is_some() {
+                    self.close_search();
                 }
             }
             Action::Back => match self.page {
                 Page::Library if self.tab != Tab::Library => {
                     self.actions.push(Action::SetTab(Tab::Library))
                 }
-                Page::Library if !self.query.is_empty() => self.actions.push(Action::ClearSearch),
                 Page::Library if self.notice.is_some() => self.notice = None,
                 Page::Library => self.actions.push(Action::Menu),
+                Page::Search => self.close_search(),
                 Page::Game { id, .. } => {
-                    if let Some(rows) = self.active_rows() {
-                        rows.focus_game(id);
+                    if let Some(tiles) = self.active_tiles() {
+                        tiles.focus_game(id);
                     }
-                    self.page = Page::Library;
+                    self.page = if self.search.is_some() {
+                        Page::Search
+                    } else {
+                        Page::Library
+                    };
                 }
                 Page::PlayableTypes { .. } | Page::Settings { .. } => {
                     self.page = self.page_stack.pop().unwrap_or(Page::Library);
@@ -1638,36 +1896,7 @@ impl App {
         if self.owned.get().is_none() {
             return;
         }
-        let query = self.query.trim().to_lowercase();
-        if !query.is_empty() {
-            // Searching narrows the whole screen to one row of matches,
-            // owned first then installed-only, each in its usual order.
-            let mut seen = std::collections::HashSet::new();
-            let matches: Vec<i64> = self
-                .owned_ids()
-                .into_iter()
-                .chain(self.installed_ids())
-                .filter(|id| seen.insert(*id))
-                .filter(|id| {
-                    self.catalog
-                        .get(id)
-                        .is_some_and(|g| self.passes(g) && g.title.to_lowercase().contains(&query))
-                })
-                .collect();
-            let title = match matches.len() {
-                0 => "No matches".to_string(),
-                1 => "1 match".to_string(),
-                n => format!("{n} matches"),
-            };
-            self.rows.set_sections(vec![ui::Section {
-                title,
-                games: matches,
-                note: None,
-                more: false,
-                collection: None,
-            }]);
-            return;
-        }
+        self.rebuild_search();
         let mut sections = Vec::new();
 
         sections.extend(self.section(|_| "Installed".into(), self.installed_ids()));
@@ -2048,6 +2277,9 @@ impl App {
     }
 
     fn drive_shot(&mut self, ctx: &egui::Context) {
+        // A download that failed stays listed, and has nothing left to
+        // wait for.
+        let busy = self.installs.values().any(|i| i.error.is_none()) || !self.running.is_empty();
         let Some(shot) = self.shot.as_mut() else {
             return;
         };
@@ -2078,7 +2310,7 @@ impl App {
             }
             shot.capture_pending = false;
             shot.captured = true;
-            if shot.script.is_empty() && self.installs.is_empty() && self.running.is_empty() {
+            if shot.script.is_empty() && !busy {
                 self.shot = None;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -2097,7 +2329,11 @@ impl App {
                 Step::Act(action) => self.actions.push(action),
                 Step::Search(text) => {
                     self.query = text;
-                    self.rebuild_sections();
+                    if self.keyboard.is_some() {
+                        self.ask_search();
+                    } else {
+                        self.search_typed();
+                    }
                 }
                 Step::Wait(duration) => shot.wait_until = Some(now + duration),
                 Step::Report => self.report = Some(sample::report()),
@@ -2115,12 +2351,11 @@ impl App {
 
         // An install the script started runs to the end before the window
         // closes; closing would kill the daemon under it.
-        let settled = loaded && self.installs.is_empty() && self.running.is_empty();
+        let settled = loaded && !busy;
         if settled && shot.settled_at.is_none() {
             shot.settled_at = Some(now);
         }
         let ready = shot.settled_at.is_some_and(|at| now >= at + COVER_GRACE);
-        let busy = !self.installs.is_empty() || !self.running.is_empty();
         if ready || (now >= shot.deadline && !busy) {
             if shot.captured {
                 self.shot = None;
@@ -2291,6 +2526,22 @@ impl App {
                     {
                         filtered.failed.extend(failed);
                         self.rebuild_collection_sections();
+                    }
+                }
+                Event::SearchResults { ask, query, games } => {
+                    if ask == self.search_asks
+                        && let Some(search) = &mut self.search
+                    {
+                        search.answered = query;
+                        search.results = games.iter().map(|g| g.id).collect();
+                        search.grid.rewind();
+                        self.catalog_add(Source::Search, &games);
+                        self.rebuild_search();
+                    }
+                }
+                Event::SearchFailed { ask } => {
+                    if ask == self.search_asks {
+                        self.notify("Couldn't search".to_string());
                     }
                 }
                 Event::Caves(caves) => {
@@ -2755,7 +3006,7 @@ impl App {
     fn open_rating_filter(&mut self) {
         // Counts are of the Library tab's games after "Playable here";
         // collection rows page in, so there they are left off.
-        let listed: Vec<i64> = if self.tab == Tab::Library {
+        let listed: Vec<i64> = if self.toolbar_tab() == Tab::Library {
             let mut seen = std::collections::HashSet::new();
             self.owned
                 .get()
@@ -2772,7 +3023,7 @@ impl App {
         let choices = RatingFilter::ALL
             .iter()
             .map(|filter| {
-                if *filter == RatingFilter::Any || self.tab != Tab::Library {
+                if *filter == RatingFilter::Any || self.toolbar_tab() != Tab::Library {
                     return filter.label().to_string();
                 }
                 let count = listed
@@ -3114,7 +3365,7 @@ impl App {
         self.page = Page::Library;
         self.tab = Tab::default();
         self.toolbar_focus = [None; Tab::ALL.len()];
-        self.query.clear();
+        self.end_search();
         self.rows = ui::Rows::default();
         self.collection_rows = ui::Rows::default();
         self.catalog.clear();
@@ -3201,6 +3452,35 @@ impl App {
 
     /// What the footer offers on the current page, in reading order.
     fn hints(&self) -> Vec<(Vec<Glyph>, String)> {
+        if self.keyboard.is_some() && self.prompt.is_none() {
+            let back = if self.query.is_empty() {
+                "Close"
+            } else {
+                "Delete"
+            };
+            return [
+                (Glyph::Confirm, "Type"),
+                (Glyph::Back, back),
+                (Glyph::Secondary, "Space"),
+                (Glyph::TabLeft, "Symbols"),
+                (Glyph::Menu, "Done"),
+            ]
+            .map(|(glyph, label)| (vec![glyph], label.to_string()))
+            .to_vec();
+        }
+        if self.typing && self.prompt.is_none() && self.menu.is_none() {
+            let mut hints = Vec::new();
+            if !self.rows_empty() {
+                hints.push((vec![Glyph::Confirm], "Results".to_string()));
+            }
+            let back = if self.query.is_empty() {
+                "Back"
+            } else {
+                "Clear"
+            };
+            hints.push((vec![Glyph::Back], back.to_string()));
+            return hints;
+        }
         if let Some(focus) = self.menu {
             let items = self.menu_items();
             let mut hints = Vec::new();
@@ -3283,7 +3563,7 @@ impl App {
         }
         // The tab strip already shows the bumpers, so no hint repeats them.
         match self.page {
-            Page::Library => {
+            Page::Library | Page::Search => {
                 let (_, stops) = self.toolbar();
                 let rows_empty = self.rows_empty();
                 let on_toolbar = self.toolbar_focus_in(stops.len(), rows_empty).is_some();
@@ -3302,7 +3582,7 @@ impl App {
                 if let Some(label) = confirm {
                     hints.push((vec![Glyph::Confirm], label.to_string()));
                 }
-                if self.input_mode == InputMode::Gamepad && self.tab != Tab::Downloads {
+                if self.input_mode == InputMode::Gamepad && self.toolbar_tab() != Tab::Downloads {
                     let label = if !on_toolbar {
                         Some("Filters")
                     } else {
@@ -3313,13 +3593,23 @@ impl App {
                     }
                 }
                 match self.tab {
+                    _ if self.page == Page::Search => {
+                        hints.push((vec![Glyph::Search], "Search".to_string()));
+                        hints.push((vec![Glyph::Back], "Back".to_string()));
+                    }
                     Tab::Library => {
                         if self.input_mode != InputMode::Gamepad && !self.handheld {
                             hints.push((vec![Glyph::Secondary], "Search".to_string()));
                         }
+                        if self.keyboard_search() {
+                            hints.push((vec![Glyph::Search], "Search".to_string()));
+                        }
                         hints.push((vec![Glyph::Menu], "Menu".to_string()));
                     }
                     Tab::Collections | Tab::Downloads => {
+                        if self.keyboard_search() {
+                            hints.push((vec![Glyph::Search], "Search".to_string()));
+                        }
                         hints.push((vec![Glyph::Back], "Back".to_string()));
                     }
                 }
@@ -3441,7 +3731,9 @@ impl App {
         if pad.pressed || keys || touches {
             self.input_seen = true;
             self.intro.skip();
+            self.last_input = Instant::now();
         }
+        self.rest_screens(ctx);
         self.drive_shot(ctx);
         // Before drawing, so the frame that reads a press already shows it.
         self.apply_actions(ctx);
@@ -3463,10 +3755,97 @@ impl App {
 
     /// Draws the device's second screen.
     pub fn update_second(&mut self, ui: &mut egui::Ui) {
-        ui::second_screen(ui, &self.glyphs);
+        let screen = ui.max_rect();
+        // While the keyboard has the first screen, the page it searches
+        // is shown here.
+        self.second_shows_page = self.keyboard.is_some();
+        if self.second_shows_page {
+            let m = ui::Metrics::for_screen(screen, self.handheld);
+            egui::CentralPanel::default()
+                .frame(Self::page_frame(&m))
+                .show(ui, |ui| self.draw_page(ui, &m));
+            return;
+        }
+        let rest = ui::second_screen(ui, &self.glyphs);
+        if self
+            .intro
+            .draw_second(ui.ctx(), screen, self.glyphs.logo(), rest)
+        {
+            ui.ctx().request_repaint();
+        }
+        if self.quitting.is_some() {
+            self.power_off.draw_second(ui.ctx(), screen);
+        }
+    }
+
+    /// The second screen is animating or following the first, and is
+    /// drawn whenever the first is.
+    pub fn second_screen_live(&self) -> bool {
+        self.intro.first_screen_dark()
+            || self.quitting.is_some()
+            || self.keyboard.is_some()
+            || self.second_shows_page
+    }
+
+    /// Blanks the screens of a handheld left alone. A still picture left
+    /// up for hours marks an LCD.
+    fn rest_screens(&mut self, ctx: &egui::Context) {
+        // A game has the screens and the firmware its own timers.
+        if !self.running.is_empty() || self.quitting.is_some() {
+            self.last_input = Instant::now();
+            return;
+        }
+        let Some(firmware) = crate::handheld::firmware() else {
+            return;
+        };
+        if self.screens_off {
+            // The firmware lights them again after a sleep.
+            firmware.screens_lit(false);
+            ctx.request_repaint_after(Self::SCREENS_OFF_CHECK);
+            return;
+        }
+        let left = Self::SCREENS_OFF_AFTER.saturating_sub(self.last_input.elapsed());
+        if left.is_zero() {
+            log::info!("idle: screens off");
+            self.screens_off = true;
+            firmware.screens_lit(false);
+            ctx.request_repaint_after(Self::SCREENS_OFF_CHECK);
+        } else {
+            ctx.request_repaint_after(left);
+        }
+    }
+
+    /// The screens are blank for idleness: the host draws black, wakes
+    /// them at the next press and keeps that press from doing anything else.
+    pub fn screens_off(&self) -> bool {
+        self.screens_off
+    }
+
+    pub fn wake_screens(&mut self) {
+        self.screens_off = false;
+        self.last_input = Instant::now();
+        if let Some(firmware) = crate::handheld::firmware() {
+            firmware.screens_lit(true);
+        }
+        log::info!("idle: screens on");
+    }
+
+    /// A second screen is up, so the intro plays across both.
+    pub fn has_second_screen(&mut self) {
+        self.second_screen = true;
+        self.intro.split();
+    }
+
+    /// The first screen shows only the background while the second has
+    /// the intro.
+    pub fn first_screen_dark(&self) -> bool {
+        self.intro.first_screen_dark()
     }
 
     pub fn on_close(&mut self) {
+        if self.screens_off {
+            self.wake_screens();
+        }
         self.backend.shutdown();
     }
 }
@@ -3491,6 +3870,351 @@ impl App {
     const NOTICE_FOR: Duration = Duration::from_secs(8);
     /// How long the update button reports a clean check.
     const UP_TO_DATE_FOR: Duration = Duration::from_secs(4);
+
+    fn page_frame(m: &ui::Metrics) -> egui::Frame {
+        egui::Frame::new().fill(ui::BG).inner_margin(egui::Margin {
+            left: m.margin as i8,
+            right: m.margin as i8,
+            top: m.top as i8,
+            bottom: m.frame(6.0) as i8,
+        })
+    }
+
+    /// The page under the footer: the header, then the tab or the open
+    /// game.
+    fn draw_page(&mut self, ui: &mut egui::Ui, m: &ui::Metrics) {
+        // A row of the strip's height from the start, so the logo
+        // and the right-hand text center on the tabs' line.
+        let row = egui::vec2(ui.available_width(), ui::tab_strip_height(ui, m));
+        let centered = egui::Layout::left_to_right(egui::Align::Center);
+        ui.allocate_ui_with_layout(row, centered, |ui| {
+            let home = ui::logo(ui, m, &self.glyphs, !self.intro.carries_logo());
+            self.intro.set_home(home);
+            if self.login.is_some() {
+                ui.allocate_exact_size(
+                    egui::vec2(0.0, ui::tab_strip_height(ui, m)),
+                    egui::Sense::hover(),
+                );
+            } else if matches!(self.page, Page::Library | Page::Search) {
+                let active = (self.page != Page::Search).then_some(self.tab);
+                let downloading = self
+                    .downloads
+                    .iter()
+                    .filter(|d| d.finished_at.is_none())
+                    .count();
+                if let Some(tab) = ui::tab_strip(
+                    ui,
+                    m,
+                    &self.glyphs,
+                    self.input_mode,
+                    active,
+                    downloading,
+                    self.keyboard.is_none(),
+                ) {
+                    self.actions.push(Action::SetTab(tab));
+                }
+            } else if self.input_mode != InputMode::Gamepad {
+                // A pointer has no Back key; the strip's slot holds
+                // the way back. The pad's footer hint covers it.
+                ui.spacing_mut().item_spacing.x = m.space(8.0);
+                if ui::back_button(ui, m).clicked() {
+                    self.actions.push(Action::Back);
+                }
+                let has_url = match self.page {
+                    Page::Game { id, .. } => self.game(id).is_some_and(|g| !g.url.is_empty()),
+                    Page::Library
+                    | Page::Search
+                    | Page::PlayableTypes { .. }
+                    | Page::Settings { .. } => false,
+                };
+                if has_url && ui::qr_button(ui, m).clicked() {
+                    self.actions.push(Action::ShowQr);
+                }
+            } else {
+                // The strip's slot stays empty at the strip's height,
+                // so the frame around the page does not move.
+                ui.allocate_exact_size(
+                    egui::vec2(0.0, ui::tab_strip_height(ui, m)),
+                    egui::Sense::hover(),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = m.space(12.0);
+                if let Some(reading) = self.battery.reading() {
+                    ui::battery(ui, m, reading);
+                }
+                // The network mark goes before the name: the name
+                // is what gives way when the row is short, and
+                // it elides rather than wrapping into the tabs.
+                if !self.online {
+                    ui::offline(ui, m);
+                } else if self.syncing {
+                    ui::syncing(ui, m);
+                }
+                if let Some(user) = self.profile.as_ref().and_then(|p| p.user.as_ref())
+                    && ui.available_width() >= m.space(48.0)
+                {
+                    ui::subtle_truncated(ui, m, user.name());
+                }
+            });
+        });
+        // The Downloads toolbar scrolls with its list instead.
+        let toolbar_shown = matches!(self.page, Page::Library | Page::Search)
+            && match self.toolbar_tab() {
+                Tab::Library => self.owned.get().is_some(),
+                Tab::Collections => self.collections.get().is_some(),
+                Tab::Downloads => false,
+            };
+        if toolbar_shown {
+            ui.add_space(m.frame(8.0));
+            ui.horizontal(|ui| {
+                let (controls, stops) = self.toolbar();
+                let focused = self
+                    .toolbar_focus_in(stops.len(), self.rows_empty())
+                    .filter(|_| self.keyboard.is_none() && !self.typing);
+                let response = ui::toolbar(ui, m, &controls, focused);
+                if let Some(index) = response.hovered {
+                    self.actions.push(Action::FocusToolbar(index));
+                }
+                if let Some(index) = response.clicked {
+                    self.actions.push(stops[index].action.clone());
+                }
+                if !self.search_box_shown() {
+                    return;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let id = Self::search_id();
+                    let focus = std::mem::replace(&mut self.search_focus, SearchFocus::Keep);
+                    if focus == SearchFocus::Leave {
+                        ui.memory_mut(|m| m.surrender_focus(id));
+                    }
+                    let edit = ui::search_box(ui, m, id, &mut self.query);
+                    match focus {
+                        SearchFocus::Enter => edit.request_focus(),
+                        SearchFocus::EnterNextFrame => {
+                            self.search_focus = SearchFocus::Enter;
+                            ui.ctx().request_repaint();
+                        }
+                        SearchFocus::Leave | SearchFocus::Keep => {}
+                    }
+                    if edit.changed() {
+                        self.search_typed();
+                    }
+                });
+            });
+        }
+        // Under a toolbar; or, on Downloads, above the list's own
+        // ring space so its toolbar sits where the others do.
+        ui.add_space(if self.page.is_library() && self.tab == Tab::Downloads {
+            (m.frame(8.0) - m.ring).max(0.0)
+        } else {
+            m.frame(12.0)
+        });
+        if let Some(login) = &self.login {
+            ui::login(ui, m, login, &mut self.actions);
+            return;
+        }
+        match (&self.owned, self.page) {
+            // These pages stand on their own, whatever the library's state.
+            (_, Page::PlayableTypes { row }) => ui::playable_types(
+                ui,
+                m,
+                crate::playable::playable_types(),
+                &self.playable_hidden,
+                row,
+                &mut self.actions,
+            ),
+            (_, Page::Settings { row }) => {
+                let rows = self.settings_rows();
+                let about = self.about_rows();
+                ui::settings(ui, m, &rows, &about, row, &mut self.actions)
+            }
+            (Loadable::NotLoaded | Loadable::Loading, _) => ui::loading(ui, m, &self.status),
+            (Loadable::Failed(message), _) => ui::failed(ui, m, message),
+            (Loadable::Loaded(_), Page::Search) => {
+                let updatable = self.updatable();
+                let Some(search) = &mut self.search else {
+                    return;
+                };
+                let columns = ui::grid_columns(m, ui.available_width());
+                if columns != self.search_columns {
+                    self.search_columns = columns;
+                    search.grid.set(&search.matches, columns);
+                }
+                if search.matches.is_empty() {
+                    let query = &search.answered;
+                    let (title, detail) = if query.is_empty() {
+                        ("Search your games".to_string(), String::new())
+                    } else {
+                        let detail = match search.filtered {
+                            0 => String::new(),
+                            1 => "1 game is hidden by the filters".to_string(),
+                            n => format!("{n} games are hidden by the filters"),
+                        };
+                        (format!("No matches for \u{201c}{query}\u{201d}"), detail)
+                    };
+                    ui::search_empty(ui, m, &title, &detail);
+                    return;
+                }
+                ui::search_heading(ui, m, &search.answered, &search.found);
+                ui::grid(
+                    ui,
+                    m,
+                    ui::LibraryView {
+                        games: &self.catalog,
+                        installed: &self.installed,
+                        installs: &self.installs,
+                        updatable: &updatable,
+                        marks: self.cover_marks.then_some(&self.marks),
+                        covers: &self.covers,
+                        scrollbar: self.input_mode == InputMode::Keyboard,
+                        focused: self.keyboard.is_none()
+                            && !self.typing
+                            && self.toolbar_focus[tab_slot(Tab::Library)].is_none(),
+                    },
+                    &mut search.grid,
+                    &mut self.actions,
+                );
+            }
+            (Loadable::Loaded(_), Page::Library) => match self.tab {
+                Tab::Library => ui::library(
+                    ui,
+                    m,
+                    ui::LibraryView {
+                        games: &self.catalog,
+                        installed: &self.installed,
+                        installs: &self.installs,
+                        updatable: &self.updatable(),
+                        marks: self.cover_marks.then_some(&self.marks),
+                        covers: &self.covers,
+                        scrollbar: self.input_mode == InputMode::Keyboard,
+                        focused: self.toolbar_focus[tab_slot(Tab::Library)].is_none()
+                            && !self.typing,
+                    },
+                    &mut self.rows,
+                    &mut self.actions,
+                ),
+                Tab::Collections => match &self.collections {
+                    Loadable::Loaded(collections) if collections.is_empty() => {
+                        ui::placeholder(ui, m, "No collections")
+                    }
+                    Loadable::Failed(_) => ui::placeholder(ui, m, "Couldn't load collections"),
+                    // Scoped so the rows' scroll state does not share
+                    // egui ids with the Library tab's rows.
+                    Loadable::Loaded(_) => {
+                        ui.push_id("collections", |ui| {
+                            ui::library(
+                                ui,
+                                m,
+                                ui::LibraryView {
+                                    games: &self.catalog,
+                                    installed: &self.installed,
+                                    installs: &self.installs,
+                                    updatable: &self.updatable(),
+                                    marks: self.cover_marks.then_some(&self.marks),
+                                    covers: &self.covers,
+                                    scrollbar: self.input_mode == InputMode::Keyboard,
+                                    focused: self.toolbar_focus[tab_slot(Tab::Collections)]
+                                        .is_none(),
+                                },
+                                &mut self.collection_rows,
+                                &mut self.actions,
+                            );
+                        });
+                        self.want_visible_collections();
+                    }
+                    _ => ui::centered_spinner(ui, m),
+                },
+                Tab::Downloads => {
+                    let rows = self.download_rows();
+                    let (row, button) = self.downloads_row_in(&rows);
+                    let (controls, stops) = self.toolbar();
+                    let focus = match self.toolbar_focus_in(stops.len(), rows.is_empty()) {
+                        Some(index) => ui::DownloadFocus::Toolbar(index),
+                        None => ui::DownloadFocus::Row { row, button },
+                    };
+                    let mut actions = Vec::new();
+                    let response = ui::downloads(
+                        ui,
+                        m,
+                        ui::DownloadsView {
+                            rows: &rows,
+                            covers: &self.covers,
+                            toolbar: &controls,
+                            focus,
+                            scrollbar: self.input_mode == InputMode::Keyboard,
+                        },
+                        &mut actions,
+                    );
+                    self.actions.extend(actions);
+                    if let Some(index) = response.hovered {
+                        self.actions.push(Action::FocusToolbar(index));
+                    }
+                    if let Some(index) = response.clicked {
+                        self.actions.push(stops[index].action.clone());
+                    }
+                }
+            },
+            (Loadable::Loaded(_), Page::Game { id, button, shot }) => match self.catalog.get(&id) {
+                Some(game) => {
+                    let caves: Vec<&Cave> = self
+                        .caves
+                        .iter()
+                        .filter(|cave| cave.game_id() == Some(game.id))
+                        .collect();
+                    let running = self.is_running(game.id);
+                    let running_since = caves
+                        .iter()
+                        .find_map(|cave| self.running.get(&cave.id))
+                        .copied();
+                    let update = self.update_for(game.id).cloned();
+                    let failure = caves
+                        .iter()
+                        .find_map(|cave| self.launch_failures.get(&cave.id));
+                    let install_failure = self.install_failures.get(&game.id).map(String::as_str);
+                    let (info, info_loading) =
+                        match self
+                            .page_info
+                            .get(ui.ctx(), game.id, &game.url, self.online)
+                        {
+                            Lookup::Ready(info) => (Some(info), false),
+                            Lookup::Loading => (None, true),
+                            Lookup::Missing => (None, false),
+                        };
+                    ui::game_detail(
+                        ui,
+                        m,
+                        ui::GameView {
+                            game,
+                            covers: &self.covers,
+                            caves: &caves,
+                            install: self.installs.get(&game.id),
+                            running,
+                            running_since,
+                            update: update.as_ref(),
+                            online: self.online,
+                            focused_button: button,
+                            failure,
+                            install_failure,
+                            reported: reported(&self.reports, &self.caves, game.id),
+                            owned: self
+                                .owned
+                                .get()
+                                .map(|games| games.iter().any(|g| g.id == game.id)),
+                            info: info.as_deref(),
+                            info_loading,
+                            focused_shot: shot,
+                            scroll: self.detail_scroll.take(),
+                            visit: self.detail_visit,
+                        },
+                        &mut self.page_scroll,
+                        &mut self.actions,
+                    );
+                }
+                None => self.actions.push(Action::Back),
+            },
+        }
+    }
 
     fn draw(&mut self, ui: &mut egui::Ui) {
         let screen = ui.max_rect();
@@ -3530,304 +4254,16 @@ impl App {
             );
         }
         let page = egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(ui::BG).inner_margin(egui::Margin {
-                left: m.margin as i8,
-                right: m.margin as i8,
-                top: m.top as i8,
-                bottom: m.frame(6.0) as i8,
-            }))
+            .frame(Self::page_frame(&m))
             .show(ui, |ui| {
-                // A row of the strip's height from the start, so the logo
-                // and the right-hand text center on the tabs' line.
-                let row = egui::vec2(ui.available_width(), ui::tab_strip_height(ui, &m));
-                let centered = egui::Layout::left_to_right(egui::Align::Center);
-                ui.allocate_ui_with_layout(row, centered, |ui| {
-                    let home = ui::logo(ui, &m, &self.glyphs, !self.intro.running());
-                    self.intro.set_home(home);
-                    if self.login.is_some() {
-                        ui.allocate_exact_size(
-                            egui::vec2(0.0, ui::tab_strip_height(ui, &m)),
-                            egui::Sense::hover(),
-                        );
-                    } else if self.page.is_library() {
-                        let downloading = self
-                            .downloads
-                            .iter()
-                            .filter(|d| d.finished_at.is_none())
-                            .count();
-                        if let Some(tab) = ui::tab_strip(
-                            ui,
-                            &m,
-                            &self.glyphs,
-                            self.input_mode,
-                            self.tab,
-                            downloading,
-                        ) {
-                            self.actions.push(Action::SetTab(tab));
-                        }
-                    } else if self.input_mode != InputMode::Gamepad {
-                        // A pointer has no Back key; the strip's slot holds
-                        // the way back. The pad's footer hint covers it.
-                        if ui::back_button(ui, &m).clicked() {
-                            self.actions.push(Action::Back);
-                        }
-                        let has_url = match self.page {
-                            Page::Game { id, .. } => {
-                                self.game(id).is_some_and(|g| !g.url.is_empty())
-                            }
-                            Page::Library | Page::PlayableTypes { .. } | Page::Settings { .. } => {
-                                false
-                            }
-                        };
-                        if has_url && ui::qr_button(ui, &m).clicked() {
-                            self.actions.push(Action::ShowQr);
-                        }
-                    } else {
-                        // The strip's slot stays empty at the strip's height,
-                        // so the frame around the page does not move.
-                        ui.allocate_exact_size(
-                            egui::vec2(0.0, ui::tab_strip_height(ui, &m)),
-                            egui::Sense::hover(),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = m.space(12.0);
-                        if let Some(reading) = self.battery.reading() {
-                            ui::battery(ui, &m, reading);
-                        }
-                        // The network mark goes before the name: the name
-                        // is what gives way when the row is short, and
-                        // it elides rather than wrapping into the tabs.
-                        if !self.online {
-                            ui::offline(ui, &m);
-                        } else if self.syncing {
-                            ui::syncing(ui, &m);
-                        }
-                        if let Some(user) = self.profile.as_ref().and_then(|p| p.user.as_ref())
-                            && ui.available_width() >= m.space(48.0)
-                        {
-                            ui::subtle_truncated(ui, &m, user.name());
-                        }
-                    });
-                });
-                // The Downloads toolbar scrolls with its list instead.
-                let toolbar_shown = self.page.is_library()
-                    && match self.tab {
-                        Tab::Library => self.owned.get().is_some(),
-                        Tab::Collections => self.collections.get().is_some(),
-                        Tab::Downloads => false,
+                if let Some(keyboard) = &self.keyboard {
+                    let found = match &self.search {
+                        Some(search) if !self.query.trim().is_empty() => &search.found,
+                        _ => "",
                     };
-                if toolbar_shown {
-                    ui.add_space(m.frame(8.0));
-                    ui.horizontal(|ui| {
-                        let (controls, stops) = self.toolbar();
-                        let focused = self.toolbar_focus_in(stops.len(), self.rows_empty());
-                        let response = ui::toolbar(ui, &m, &controls, focused);
-                        if let Some(index) = response.hovered {
-                            self.actions.push(Action::FocusToolbar(index));
-                        }
-                        if let Some(index) = response.clicked {
-                            self.actions.push(stops[index].action.clone());
-                        }
-                        if self.tab != Tab::Library || self.handheld {
-                            return;
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let id = Self::search_id();
-                            if std::mem::take(&mut self.blur_search) {
-                                ui.memory_mut(|m| m.surrender_focus(id));
-                            }
-                            let edit = ui.add(
-                                egui::TextEdit::singleline(&mut self.query)
-                                    .id(id)
-                                    .hint_text(
-                                        egui::RichText::new("Search")
-                                            .font(egui::FontId::proportional(m.label)),
-                                    )
-                                    .desired_width(m.space(200.0))
-                                    .font(egui::FontId::proportional(m.label)),
-                            );
-                            if std::mem::take(&mut self.focus_search) {
-                                edit.request_focus();
-                            }
-                            if edit.changed() {
-                                self.rebuild_sections();
-                            }
-                        });
-                    });
-                }
-                // Under a toolbar; or, on Downloads, above the list's own
-                // ring space so its toolbar sits where the others do.
-                ui.add_space(if self.page.is_library() && self.tab == Tab::Downloads {
-                    (m.frame(8.0) - m.ring).max(0.0)
+                    ui::keyboard(ui, &m, keyboard, &self.query, found, &mut self.actions);
                 } else {
-                    m.frame(12.0)
-                });
-                if let Some(login) = &self.login {
-                    ui::login(ui, &m, login, &mut self.actions);
-                    return;
-                }
-                match (&self.owned, self.page) {
-                    // These pages stand on their own, whatever the library's state.
-                    (_, Page::PlayableTypes { row }) => ui::playable_types(
-                        ui,
-                        &m,
-                        crate::playable::playable_types(),
-                        &self.playable_hidden,
-                        row,
-                        &mut self.actions,
-                    ),
-                    (_, Page::Settings { row }) => {
-                        let rows = self.settings_rows();
-                        let about = self.about_rows();
-                        ui::settings(ui, &m, &rows, &about, row, &mut self.actions)
-                    }
-                    (Loadable::NotLoaded | Loadable::Loading, _) => {
-                        ui::loading(ui, &m, &self.status)
-                    }
-                    (Loadable::Failed(message), _) => ui::failed(ui, &m, message),
-                    (Loadable::Loaded(_), Page::Library) => match self.tab {
-                        Tab::Library => ui::library(
-                            ui,
-                            &m,
-                            ui::LibraryView {
-                                games: &self.catalog,
-                                installed: &self.installed,
-                                installs: &self.installs,
-                                updatable: &self.updatable(),
-                                marks: self.cover_marks.then_some(&self.marks),
-                                covers: &self.covers,
-                                scrollbar: self.input_mode == InputMode::Keyboard,
-                                focused: self.toolbar_focus[tab_slot(Tab::Library)].is_none(),
-                            },
-                            &mut self.rows,
-                            &mut self.actions,
-                        ),
-                        Tab::Collections => match &self.collections {
-                            Loadable::Loaded(collections) if collections.is_empty() => {
-                                ui::placeholder(ui, &m, "No collections")
-                            }
-                            Loadable::Failed(_) => {
-                                ui::placeholder(ui, &m, "Couldn't load collections")
-                            }
-                            // Scoped so the rows' scroll state does not share
-                            // egui ids with the Library tab's rows.
-                            Loadable::Loaded(_) => {
-                                ui.push_id("collections", |ui| {
-                                    ui::library(
-                                        ui,
-                                        &m,
-                                        ui::LibraryView {
-                                            games: &self.catalog,
-                                            installed: &self.installed,
-                                            installs: &self.installs,
-                                            updatable: &self.updatable(),
-                                            marks: self.cover_marks.then_some(&self.marks),
-                                            covers: &self.covers,
-                                            scrollbar: self.input_mode == InputMode::Keyboard,
-                                            focused: self.toolbar_focus[tab_slot(Tab::Collections)]
-                                                .is_none(),
-                                        },
-                                        &mut self.collection_rows,
-                                        &mut self.actions,
-                                    );
-                                });
-                                self.want_visible_collections();
-                            }
-                            _ => ui::centered_spinner(ui, &m),
-                        },
-                        Tab::Downloads => {
-                            let rows = self.download_rows();
-                            let (row, button) = self.downloads_row_in(&rows);
-                            let (controls, stops) = self.toolbar();
-                            let focus = match self.toolbar_focus_in(stops.len(), rows.is_empty()) {
-                                Some(index) => ui::DownloadFocus::Toolbar(index),
-                                None => ui::DownloadFocus::Row { row, button },
-                            };
-                            let mut actions = Vec::new();
-                            let response = ui::downloads(
-                                ui,
-                                &m,
-                                ui::DownloadsView {
-                                    rows: &rows,
-                                    covers: &self.covers,
-                                    toolbar: &controls,
-                                    focus,
-                                    scrollbar: self.input_mode == InputMode::Keyboard,
-                                },
-                                &mut actions,
-                            );
-                            self.actions.extend(actions);
-                            if let Some(index) = response.hovered {
-                                self.actions.push(Action::FocusToolbar(index));
-                            }
-                            if let Some(index) = response.clicked {
-                                self.actions.push(stops[index].action.clone());
-                            }
-                        }
-                    },
-                    (Loadable::Loaded(_), Page::Game { id, button, shot }) => {
-                        match self.catalog.get(&id) {
-                            Some(game) => {
-                                let caves: Vec<&Cave> = self
-                                    .caves
-                                    .iter()
-                                    .filter(|cave| cave.game_id() == Some(game.id))
-                                    .collect();
-                                let running = self.is_running(game.id);
-                                let running_since = caves
-                                    .iter()
-                                    .find_map(|cave| self.running.get(&cave.id))
-                                    .copied();
-                                let update = self.update_for(game.id).cloned();
-                                let failure = caves
-                                    .iter()
-                                    .find_map(|cave| self.launch_failures.get(&cave.id));
-                                let install_failure =
-                                    self.install_failures.get(&game.id).map(String::as_str);
-                                let (info, info_loading) = match self.page_info.get(
-                                    ui.ctx(),
-                                    game.id,
-                                    &game.url,
-                                    self.online,
-                                ) {
-                                    Lookup::Ready(info) => (Some(info), false),
-                                    Lookup::Loading => (None, true),
-                                    Lookup::Missing => (None, false),
-                                };
-                                ui::game_detail(
-                                    ui,
-                                    &m,
-                                    ui::GameView {
-                                        game,
-                                        covers: &self.covers,
-                                        caves: &caves,
-                                        install: self.installs.get(&game.id),
-                                        running,
-                                        running_since,
-                                        update: update.as_ref(),
-                                        online: self.online,
-                                        focused_button: button,
-                                        failure,
-                                        install_failure,
-                                        reported: reported(&self.reports, &self.caves, game.id),
-                                        owned: self
-                                            .owned
-                                            .get()
-                                            .map(|games| games.iter().any(|g| g.id == game.id)),
-                                        info: info.as_deref(),
-                                        info_loading,
-                                        focused_shot: shot,
-                                        scroll: self.detail_scroll.take(),
-                                        visit: self.detail_visit,
-                                    },
-                                    &mut self.page_scroll,
-                                    &mut self.actions,
-                                );
-                            }
-                            None => self.actions.push(Action::Back),
-                        }
-                    }
+                    self.draw_page(ui, &m);
                 }
             })
             .response
@@ -4152,11 +4588,40 @@ struct Filtered {
     failed: std::collections::HashSet<i64>,
 }
 
+/// A search of the player's games, from when its page opens until it is
+/// left.
+#[derive(Default)]
+struct Search {
+    /// What butler found for the last search answered, best first.
+    results: Vec<i64>,
+    /// What was typed for the results on screen.
+    answered: String,
+    /// The results that pass the filters.
+    matches: Vec<i64>,
+    /// Games that match but for the filters.
+    filtered: usize,
+    /// How many games were found, as the heading says it.
+    found: String,
+    grid: ui::Grid,
+}
+
+/// A change of keyboard focus for the search box to make as it is drawn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchFocus {
+    Keep,
+    Enter,
+    /// After an arrow press: egui moves focus on with the press in the
+    /// frame it arrives.
+    EnterNextFrame,
+    Leave,
+}
+
 /// Where a catalog entry came from. A later variant's copy of a game
 /// replaces an earlier one's, never the reverse: the owned list's is the
 /// profile's own view of the game.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Source {
+    Search,
     Collection,
     Install,
     Owned,

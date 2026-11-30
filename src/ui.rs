@@ -8,10 +8,11 @@ use egui::{Color32, CornerRadius, FontId, Rect, Sense, Stroke, TextureHandle, Ui
 use crate::actions::{Action, Direction, Page, Tab, wrap_step};
 use crate::glyphs::{Glyph, Glyphs, InputMode};
 use crate::images::{Animation, CoverLoader, Variant};
+use crate::keyboard::{Key, Keyboard};
 use crate::model::human_size;
 use crate::model::{
-    Cave, Game, GameUpdate, InstallState, LaunchFailure, Mark, Prompt, UploadExt, game_price,
-    human_duration, human_duration_seconds,
+    Cave, Game, GameClassification, GameUpdate, InstallState, LaunchFailure, Mark, Prompt,
+    UploadExt, game_price, human_duration, human_duration_seconds,
 };
 use crate::page_info::PageInfo;
 use crate::playable::{
@@ -25,6 +26,7 @@ use crate::report::{self, Rating, Report, SavedReport};
 pub const BG: Color32 = Color32::from_gray(0x15);
 const TILE_BG: Color32 = Color32::from_gray(0x1e);
 const TILE_HOVER: Color32 = Color32::from_gray(0x2a);
+const EMPTY_COVER_ICON: Color32 = Color32::from_gray(0x40);
 pub const TEXT: Color32 = Color32::from_rgb(0xff, 0xff, 0xf0);
 const ACCENT: Color32 = Color32::from_rgb(0xfa, 0x5c, 0x5c);
 const DIM: Color32 = Color32::from_gray(0xba);
@@ -48,6 +50,8 @@ const FILTER_BORDER: Color32 = Color32::from_rgb(0x84, 0x34, 0x42);
 const LATO_REGULAR: &[u8] = include_bytes!("../assets/fonts/Lato-Regular.ttf");
 const LATO_BOLD: &[u8] = include_bytes!("../assets/fonts/Lato-Bold.ttf");
 const LATO_BLACK: &[u8] = include_bytes!("../assets/fonts/Lato-Black.ttf");
+/// itch.io's empty cover icons, one per classification (make cover-icons).
+const COVER_ICONS: &[u8] = include_bytes!("../assets/fonts/itch-covers.ttf");
 
 /// Lato, the itch app's face, ahead of egui's bundled fonts, which stay
 /// for the glyphs Lato lacks.
@@ -57,6 +61,7 @@ pub fn install_fonts(ctx: &egui::Context) {
         ("lato", LATO_REGULAR),
         ("lato-bold", LATO_BOLD),
         ("lato-black", LATO_BLACK),
+        ("covers", COVER_ICONS),
     ] {
         fonts
             .font_data
@@ -76,6 +81,10 @@ pub fn install_fonts(ctx: &egui::Context) {
         list.extend(fallback.iter().cloned());
         fonts.families.insert(family, list);
     }
+    fonts.families.insert(
+        egui::FontFamily::Name("covers".into()),
+        vec!["covers".into()],
+    );
     ctx.set_fonts(fonts);
 }
 
@@ -534,6 +543,140 @@ fn glide(current: &mut f32, goal: &mut Option<f32>, dt: f32) -> bool {
     true
 }
 
+/// A list's vertical scroll: where it is, and where a follow-scroll is
+/// taking it.
+#[derive(Default)]
+struct VScroll {
+    offset: f32,
+    /// Where a follow-scroll is heading, while one is under way.
+    goal: Option<f32>,
+    /// How far the list can scroll, as last laid out, so a swipe stops at
+    /// the end instead of overshooting and snapping back.
+    max: f32,
+    /// The list's visible height, as last laid out.
+    view_height: f32,
+}
+
+impl VScroll {
+    /// The window changed size: offsets scale with everything else.
+    fn rescale(&mut self, ratio: f32) {
+        self.offset *= ratio;
+        self.goal = None;
+    }
+
+    /// Starts a follow-scroll to `goal`, as near as the list can get.
+    fn head_to(&mut self, goal: f32) {
+        self.goal = Some(goal.clamp(0.0, self.max)).filter(|&goal| goal != self.offset);
+    }
+
+    /// Sets `area` up for this frame: at the offset a finger `forced`, at
+    /// the saved one after the list was `relaid`, or a step toward the
+    /// `follow` span, a top and height to bring into view. Returns the
+    /// offset a glide sent, for [`Self::record`].
+    fn apply(
+        &mut self,
+        mut area: egui::ScrollArea,
+        forced: Option<f32>,
+        relaid: bool,
+        follow: Option<(f32, f32)>,
+        dt: f32,
+    ) -> (egui::ScrollArea, Option<f32>) {
+        let mut sent = None;
+        if let Some(offset) = forced {
+            self.goal = None;
+            area = area.vertical_scroll_offset(offset);
+        } else if relaid {
+            area = area.vertical_scroll_offset(self.offset);
+        } else {
+            if let Some((top, height)) = follow {
+                // A span that is not wholly in view goes to the top, the
+                // way console home screens settle on a row. Aligning its
+                // bottom instead would leave the one above it cut off.
+                // Measured from where the list is heading, so quick
+                // presses stack up instead of restarting from mid-glide.
+                let bottom = top + height;
+                let mut offset = self.goal.unwrap_or(self.offset);
+                if top < offset || bottom > offset + self.view_height {
+                    offset = top;
+                }
+                self.goal = Some(offset.max(0.0)).filter(|&goal| goal != self.offset);
+            }
+            if glide(&mut self.offset, &mut self.goal, dt) {
+                area = area.vertical_scroll_offset(self.offset);
+                sent = Some(self.offset);
+            }
+        }
+        (area, sent)
+    }
+
+    /// Takes in where the area ended up this frame.
+    fn record<R>(
+        &mut self,
+        ctx: &egui::Context,
+        output: &egui::scroll_area::ScrollAreaOutput<R>,
+        sent: Option<f32>,
+    ) {
+        self.offset = output.state.offset.y;
+        // The area did not land where it was sent: it clamped, so the
+        // goal is out of reach.
+        if sent.is_some_and(|sent| (sent - self.offset).abs() > 0.5) {
+            self.goal = None;
+        }
+        if self.goal.is_some() {
+            ctx.request_repaint();
+        }
+        self.max = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    }
+}
+
+/// Whether the sizes changed since a list was last laid out, and by what
+/// ratio. Scroll offsets are in points of that layout; every length
+/// scales with `m.scale`, so they scale along.
+fn relaid(laid_out: &mut Option<Metrics>, m: &Metrics) -> Option<f32> {
+    let ratio = match *laid_out {
+        Some(old) if old != *m => Some(m.scale / old.scale),
+        _ => None,
+    };
+    *laid_out = Some(*m);
+    ratio
+}
+
+/// Whether the pointer moved since the last frame. Only then does it take
+/// focus, so the keyboard keeps it while the mouse rests on a tile, and a
+/// window that opens under the cursor does not start focused on whatever
+/// is beneath.
+fn pointer_moved_since(ui: &Ui, last: &mut Option<egui::Pos2>) -> bool {
+    let pointer = ui.input(|input| input.pointer.latest_pos());
+    let moved = matches!((*last, pointer), (Some(a), Some(b)) if a != b);
+    *last = pointer;
+    moved
+}
+
+/// Playback follows focus: the animation at `wanted`, or none.
+fn play(
+    ctx: &egui::Context,
+    covers: &CoverLoader,
+    playing: &mut Option<Playing>,
+    wanted: Option<&str>,
+) {
+    if playing.as_ref().map(|p| p.url.as_str()) != wanted {
+        *playing = None;
+    }
+    if let Some(url) = wanted
+        && playing.is_none()
+        && let Some(animation) = covers.animation(ctx, url)
+    {
+        let textures = vec![None; animation.frames.len()];
+        log::debug!("playing {} frames of {url}", animation.frames.len());
+        *playing = Some(Playing {
+            url: url.to_string(),
+            animation,
+            started: Instant::now(),
+            textures,
+        });
+    }
+}
+
 struct Playing {
     url: String,
     animation: Arc<Animation>,
@@ -575,20 +718,16 @@ pub struct Rows {
     /// The sizes the rows were last laid out with. Scroll offsets are in
     /// points of that layout; when the window is resized they are stale.
     laid_out: Option<Metrics>,
-    vscroll: f32,
+    scroll: VScroll,
     hscroll: Vec<f32>,
-    /// Where a follow-scroll is heading, while one is under way.
-    vgoal: Option<f32>,
+    /// Where a row's follow-scroll is heading, while one is under way.
     hgoal: Vec<Option<f32>>,
-    /// How far each area can scroll, as last laid out, so a swipe stops at
+    /// How far each row can scroll, as last laid out, so a swipe stops at
     /// the ends instead of overshooting and snapping back.
-    vmax: f32,
     hmax: Vec<f32>,
     /// Each row's top and height as last laid out, relative to the list's
     /// top, so follow-scrolling uses real measurements.
     row_spans: Vec<(f32, f32)>,
-    /// The list's visible height, as last laid out.
-    view_height: f32,
     last_pointer: Option<egui::Pos2>,
     touch: Touch,
     /// The focused tile's animated cover, while it has one.
@@ -623,7 +762,8 @@ impl Rows {
 
     /// The rows at least partly in view, as last laid out.
     pub fn visible(&self) -> impl Iterator<Item = usize> + '_ {
-        let (top, bottom) = (self.vscroll, self.vscroll + self.view_height);
+        let top = self.scroll.offset;
+        let bottom = top + self.scroll.view_height;
         self.row_spans
             .iter()
             .enumerate()
@@ -641,34 +781,9 @@ impl Rows {
         self.cols.get(self.row).copied().unwrap_or(0)
     }
 
-    /// The game id under focus.
-    pub fn focused_game(&self) -> Option<i64> {
-        self.sections.get(self.row)?.games.get(self.col()).copied()
-    }
-
-    /// The game `step` places along from `id` in the focused row, when
-    /// `id` is the focused game; the row a game's page was opened from.
-    pub fn beside(&self, id: i64, step: i32) -> Option<i64> {
-        if self.focused_game() != Some(id) {
-            return None;
-        }
-        let col = self.col().checked_add_signed(step as isize)?;
-        self.sections.get(self.row)?.games.get(col).copied()
-    }
-
-    pub fn focus_tile(&mut self, row: usize, col: usize) {
-        if let Some(section) = self.sections.get(row)
-            && col < section.games.len()
-        {
-            self.row = row;
-            self.cols[row] = col;
-            self.touched = true;
-        }
-    }
-
     /// Moves focus off a row with no games, such as a note, to the nearest
     /// one that has some, looking below first.
-    pub fn settle_on_game(&mut self) {
+    fn settle_on_game(&mut self) {
         if self.focused_game().is_some() {
             return;
         }
@@ -682,9 +797,53 @@ impl Rows {
             self.row = row;
         }
     }
+}
 
-    /// Focuses a game by id, preferring the current row.
-    pub fn focus_game(&mut self, id: i64) {
+/// Focus among a list of game tiles, whichever way it lays them out.
+pub trait Tiles {
+    /// The game id under focus.
+    fn focused_game(&self) -> Option<i64>;
+    /// The game `step` places along from `id`, when `id` is the focused
+    /// game; the list a game's page was opened from.
+    fn beside(&self, id: i64, step: i32) -> Option<i64>;
+    fn focus_tile(&mut self, row: usize, col: usize);
+    /// Focuses a game by id and scrolls to it.
+    fn focus_game(&mut self, id: i64);
+    fn move_focus(&mut self, direction: Direction);
+    /// Focus is on the top row, where Up leaves the list.
+    fn at_top(&self) -> bool;
+    /// Focus coming down into the list from above it.
+    fn focus_top(&mut self);
+    /// Focus coming back to the game that had it.
+    fn settle(&mut self);
+}
+
+impl Tiles for Rows {
+    fn focused_game(&self) -> Option<i64> {
+        self.sections.get(self.row)?.games.get(self.col()).copied()
+    }
+
+    /// Along the focused row.
+    fn beside(&self, id: i64, step: i32) -> Option<i64> {
+        if self.focused_game() != Some(id) {
+            return None;
+        }
+        let col = self.col().checked_add_signed(step as isize)?;
+        self.sections.get(self.row)?.games.get(col).copied()
+    }
+
+    fn focus_tile(&mut self, row: usize, col: usize) {
+        if let Some(section) = self.sections.get(row)
+            && col < section.games.len()
+        {
+            self.row = row;
+            self.cols[row] = col;
+            self.touched = true;
+        }
+    }
+
+    /// Prefers the current row.
+    fn focus_game(&mut self, id: i64) {
         let in_current = self
             .sections
             .get(self.row)
@@ -702,7 +861,7 @@ impl Rows {
         }
     }
 
-    pub fn move_focus(&mut self, direction: Direction) {
+    fn move_focus(&mut self, direction: Direction) {
         if self.sections.is_empty() {
             return;
         }
@@ -726,9 +885,281 @@ impl Rows {
         self.touched = true;
         self.follow = true;
     }
+
+    fn at_top(&self) -> bool {
+        self.row == 0
+    }
+
+    fn focus_top(&mut self) {
+        self.row = 0;
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        self.settle_on_game();
+        self.follow = true;
+    }
 }
 
-/// Everything the home screen reads while drawing.
+/// Games wrapped onto lines of tiles, and which one has focus. Drawing
+/// records the scroll position; actions move the focus.
+#[derive(Default)]
+pub struct Grid {
+    games: Vec<i64>,
+    columns: usize,
+    index: usize,
+    /// Whether the user has moved focus. Until then new games land on
+    /// the first tile.
+    touched: bool,
+    /// Scroll so the focused tile is in view on the next frame.
+    pub follow: bool,
+    laid_out: Option<Metrics>,
+    scroll: VScroll,
+    /// A line's height and the distance from one line's top to the
+    /// next, as last laid out.
+    line_height: f32,
+    pitch: f32,
+    last_pointer: Option<egui::Pos2>,
+    touch: Touch,
+    /// The focused tile's animated cover, while it has one.
+    playing: Option<Playing>,
+}
+
+impl Grid {
+    /// Shows `games`, `columns` to a line. Focus stays on the game it
+    /// was on.
+    pub fn set(&mut self, games: &[i64], columns: usize) {
+        let columns = columns.max(1);
+        if games == self.games && columns == self.columns {
+            return;
+        }
+        let focused = self.touched.then(|| self.focused_game()).flatten();
+        // The focused game's line changes with the columns.
+        self.follow |= columns != self.columns;
+        self.games = games.to_vec();
+        self.columns = columns;
+        self.touch.stop();
+        self.index = self.index.min(self.games.len().saturating_sub(1));
+        if let Some(id) = focused
+            && self.focused_game() != Some(id)
+        {
+            self.focus_game(id);
+        }
+    }
+
+    /// Back to the first tile with the list at its top, for games
+    /// that are a new list and not the old one changed.
+    pub fn rewind(&mut self) {
+        self.index = 0;
+        self.touched = false;
+        self.touch.stop();
+        self.scroll = VScroll::default();
+        // Laid out as if for the first time, which starts at the top.
+        self.laid_out = None;
+    }
+
+    fn lines(&self) -> usize {
+        self.games.len().div_ceil(self.columns.max(1))
+    }
+
+    /// How many lines a page moves: those at least partly in view.
+    fn page(&self) -> usize {
+        if self.pitch <= 0.0 {
+            return 1;
+        }
+        let top = self.scroll.offset;
+        let bottom = top + self.scroll.view_height;
+        (0..self.lines())
+            .map(|line| line as f32 * self.pitch)
+            .filter(|line| *line < bottom && line + self.line_height > top)
+            .count()
+            .max(1)
+    }
+}
+
+impl Tiles for Grid {
+    fn focused_game(&self) -> Option<i64> {
+        self.games.get(self.index).copied()
+    }
+
+    fn beside(&self, id: i64, step: i32) -> Option<i64> {
+        if self.focused_game() != Some(id) {
+            return None;
+        }
+        let index = self.index.checked_add_signed(step as isize)?;
+        self.games.get(index).copied()
+    }
+
+    fn focus_tile(&mut self, row: usize, col: usize) {
+        let index = row * self.columns + col;
+        if col < self.columns && index < self.games.len() {
+            self.index = index;
+            self.touched = true;
+        }
+    }
+
+    fn focus_game(&mut self, id: i64) {
+        if let Some(index) = self.games.iter().position(|&g| g == id) {
+            self.index = index;
+            self.touched = true;
+            self.follow = true;
+        }
+    }
+
+    fn move_focus(&mut self, direction: Direction) {
+        if self.games.is_empty() {
+            return;
+        }
+        let columns = self.columns.max(1);
+        let last = self.games.len() - 1;
+        let (line, col) = (self.index / columns, self.index % columns);
+        let last_line = last / columns;
+        // The same column on another line; the last line may be short.
+        let on = |line: usize| (line * columns + col).min(last);
+        self.index = match direction {
+            Direction::Left => self.index - usize::from(col > 0),
+            Direction::Right if col + 1 < columns => (self.index + 1).min(last),
+            Direction::Right => self.index,
+            Direction::Up => on(line.saturating_sub(1)),
+            Direction::Down => on((line + 1).min(last_line)),
+            Direction::PageUp => on(line.saturating_sub(self.page())),
+            Direction::PageDown => on((line + self.page()).min(last_line)),
+            Direction::Top => on(0),
+            Direction::Bottom => on(last_line),
+            Direction::Home => line * columns,
+            Direction::End => (line * columns + columns - 1).min(last),
+        };
+        self.touched = true;
+        self.follow = true;
+    }
+
+    fn at_top(&self) -> bool {
+        self.index < self.columns.max(1)
+    }
+
+    fn focus_top(&mut self) {
+        let last = self.games.len().saturating_sub(1);
+        self.index = (self.index % self.columns.max(1)).min(last);
+        self.follow = true;
+    }
+
+    fn settle(&mut self) {
+        self.follow = true;
+    }
+}
+
+/// The line above search results: what was typed, and how many matched.
+pub fn search_heading(ui: &mut Ui, m: &Metrics, query: &str, found: &str) {
+    ui.allocate_ui(vec2(ui.available_width(), m.header_height), |ui| {
+        ui.horizontal(|ui| {
+            let title = format!("Results for \u{201c}{}\u{201d}", query.trim());
+            ui.label(egui::RichText::new(title).font(bold(m.section)).color(TEXT));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    egui::RichText::new(found)
+                        .font(FontId::proportional(m.body))
+                        .color(DIM),
+                );
+            });
+        });
+    });
+}
+
+/// The search page with no games to show: a magnifying glass over two
+/// centered lines.
+pub fn search_empty(ui: &mut Ui, m: &Metrics, title: &str, detail: &str) {
+    let center = ui.available_rect_before_wrap().center();
+    let size = m.space(56.0);
+    let icon = Rect::from_center_size(center - vec2(0.0, m.space(60.0)), vec2(size, size));
+    magnifier_icon(ui, icon, Stroke::new(m.space(5.0), DIM));
+    ui.painter().text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        title,
+        bold(m.dialog),
+        TEXT,
+    );
+    ui.painter().text(
+        center + vec2(0.0, m.space(34.0)),
+        egui::Align2::CENTER_CENTER,
+        detail,
+        FontId::proportional(m.body),
+        DIM,
+    );
+}
+
+fn magnifier_icon(ui: &Ui, rect: Rect, stroke: Stroke) {
+    let radius = rect.width() * 0.34;
+    let lens = rect.min + vec2(radius, radius) + vec2(stroke.width, stroke.width) / 2.0;
+    let reach = std::f32::consts::FRAC_1_SQRT_2;
+    ui.painter().circle_stroke(lens, radius, stroke);
+    ui.painter()
+        .line_segment([lens + vec2(reach, reach) * radius, rect.max], stroke);
+}
+
+/// The Library's text box for searching with a real keyboard, as tall as
+/// the filters beside it.
+pub fn search_box(ui: &mut Ui, m: &Metrics, id: egui::Id, query: &mut String) -> egui::Response {
+    let font = FontId::proportional(m.label);
+    let pad = vec2(m.label, m.label * 0.5);
+    let icon = m.icon(12.0);
+    let line = ui
+        .painter()
+        .layout_no_wrap("Search".to_string(), font.clone(), DIM)
+        .size()
+        .y;
+    let size = vec2(m.space(260.0), pad.y * 2.0 + line);
+    let (rect, frame) = ui.allocate_exact_size(size, Sense::click());
+    let focused = ui.memory(|memory| memory.has_focus(id));
+    ui.painter().rect(
+        rect,
+        m.space(12.0),
+        SURFACE,
+        Stroke::new(
+            m.space(1.25).max(1.0),
+            if focused { ACCENT } else { BORDER_HOVER },
+        ),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = Rect::from_min_size(
+        pos2(rect.left() + pad.x, rect.center().y - icon / 2.0),
+        vec2(icon, icon),
+    );
+    magnifier_icon(
+        ui,
+        icon_rect,
+        Stroke::new(m.space(1.75).max(1.0), if focused { TEXT } else { DIM }),
+    );
+    let inner = Rect::from_min_max(
+        pos2(icon_rect.right() + m.label * 0.5, rect.top() + pad.y),
+        pos2(rect.right() - pad.x, rect.bottom() - pad.y),
+    );
+    let edit = ui.put(
+        inner,
+        egui::TextEdit::singleline(query)
+            .id(id)
+            .frame(egui::Frame::NONE)
+            .hint_text(
+                egui::RichText::new("Search")
+                    .font(font.clone())
+                    .color(DISABLED),
+            )
+            .desired_width(inner.width())
+            .font(font),
+    );
+    if frame.clicked() {
+        edit.request_focus();
+    }
+    edit
+}
+
+/// How many tiles fit side by side in `width`.
+pub fn grid_columns(m: &Metrics, width: f32) -> usize {
+    (((width + m.gap) / (m.tile_width + m.gap)).floor() as usize).max(1)
+}
+
+/// Everything a list of game tiles reads while drawing.
+#[derive(Clone, Copy)]
 pub struct LibraryView<'a> {
     pub games: &'a std::collections::HashMap<i64, std::sync::Arc<Game>>,
     pub installed: &'a std::collections::HashSet<i64>,
@@ -740,7 +1171,7 @@ pub struct LibraryView<'a> {
     pub covers: &'a CoverLoader,
     /// Show the vertical scroll bar; a pad or finger has no use for it.
     pub scrollbar: bool,
-    /// Controller focus is in the rows rather than on the toolbar above.
+    /// Controller focus is in the list rather than on the toolbar above.
     pub focused: bool,
 }
 
@@ -771,91 +1202,43 @@ pub fn library(
     let tile_height = cover_height + m.title_height;
     let stride = tile_width + gap;
     let follow = std::mem::take(&mut rows.follow);
-    // The window changed size after the offsets were taken, so the saved
-    // offsets point into a layout that no longer exists. Every length
-    // scales with `m.scale`, so scale them along and hand them to the
-    // areas, then follow the focus once this frame's measurements are in.
-    let relaid = match rows.laid_out {
-        Some(old) if old != *m => {
-            let ratio = m.scale / old.scale;
-            rows.vscroll *= ratio;
+    // The window changed size after the offsets were taken: scale them
+    // along and hand them to the areas, then follow the focus once this
+    // frame's measurements are in.
+    let relaid = match relaid(&mut rows.laid_out, m) {
+        Some(ratio) => {
+            rows.scroll.rescale(ratio);
             for offset in &mut rows.hscroll {
                 *offset *= ratio;
             }
-            rows.vgoal = None;
             rows.hgoal.fill(None);
             rows.follow = true;
             true
         }
-        _ => false,
+        None => false,
     };
-    rows.laid_out = Some(*m);
 
     let viewport_height = ui.available_height();
-    rows.view_height = viewport_height;
+    rows.scroll.view_height = viewport_height;
     let list_rect = ui.available_rect_before_wrap();
     let no_drag = swipe_source();
     let (set_vscroll, set_hscroll) = swipe(ui, rows, list_rect);
-    let mut area = egui::ScrollArea::vertical()
+    let area = egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .scroll_source(no_drag)
         .scroll_bar_visibility(scroll_bar(ui, scrollbar));
     let dt = ui.input(|i| i.stable_dt).min(0.1);
-    let mut sent_vscroll = None;
-    if let Some(offset) = set_vscroll {
-        rows.vgoal = None;
-        area = area.vertical_scroll_offset(offset);
-    } else if relaid {
-        area = area.vertical_scroll_offset(rows.vscroll);
-    } else {
-        if follow && let Some(&(top, height)) = rows.row_spans.get(rows.row) {
-            // A row that is not wholly in view goes to the top, heading and
-            // all, the way console home screens settle on a row. Aligning
-            // its bottom instead would leave the row above it with its
-            // heading cut off. Measured from where the list is heading, so
-            // quick presses stack up instead of restarting from mid-glide.
-            let bottom = top + height;
-            let mut offset = rows.vgoal.unwrap_or(rows.vscroll);
-            if top < offset || bottom > offset + viewport_height {
-                offset = top;
-            }
-            rows.vgoal = Some(offset.max(0.0)).filter(|&goal| goal != rows.vscroll);
-        }
-        if glide(&mut rows.vscroll, &mut rows.vgoal, dt) {
-            area = area.vertical_scroll_offset(rows.vscroll);
-            sent_vscroll = Some(rows.vscroll);
-        }
-    }
+    // A row goes to the top heading and all.
+    let span = rows.row_spans.get(rows.row).copied().filter(|_| follow);
+    let (area, sent_vscroll) = rows.scroll.apply(area, set_vscroll, relaid, span, dt);
 
-    // Only a pointer that moved between two frames takes focus, so the
-    // keyboard keeps it while the mouse rests on a tile, and a window that
-    // opens under the cursor does not start focused on whatever is beneath.
-    let pointer = ui.input(|input| input.pointer.latest_pos());
-    let pointer_moved = matches!((rows.last_pointer, pointer), (Some(a), Some(b)) if a != b)
-        && rows.touch.idle();
-    rows.last_pointer = pointer;
+    let pointer_moved = pointer_moved_since(ui, &mut rows.last_pointer) && rows.touch.idle();
 
-    // Playback follows focus: the focused game's animation, or none.
-    let focused_game = rows.focused_game();
-    let wanted = focused_game
+    let wanted = rows
+        .focused_game()
         .and_then(|id| games.get(&id))
         .and_then(|g| g.animated_cover());
-    if rows.playing.as_ref().map(|p| p.url.as_str()) != wanted {
-        rows.playing = None;
-    }
-    if let Some(url) = wanted
-        && rows.playing.is_none()
-        && let Some(animation) = covers.animation(ui.ctx(), url)
-    {
-        let textures = vec![None; animation.frames.len()];
-        log::debug!("playing {} frames of {url}", animation.frames.len());
-        rows.playing = Some(Playing {
-            url: url.to_string(),
-            animation,
-            started: Instant::now(),
-            textures,
-        });
-    }
+    play(ui.ctx(), covers, &mut rows.playing, wanted);
     let mut playing = rows.playing.take();
 
     let output = area.show(ui, |ui| {
@@ -1042,21 +1425,148 @@ pub fn library(
             ui.add_space((viewport_height - height).max(0.0));
         }
     });
-    rows.vscroll = output.state.offset.y;
-    if sent_vscroll.is_some_and(|sent| (sent - output.state.offset.y).abs() > 0.5) {
-        rows.vgoal = None;
-    }
-    if rows.vgoal.is_some() {
-        ui.ctx().request_repaint();
-    }
-    rows.vmax = (output.content_size.y - output.inner_rect.height()).max(0.0);
+    rows.scroll.record(ui.ctx(), &output, sent_vscroll);
     rows.playing = playing;
+}
+
+/// Draws a [`Grid`], which scrolls up and down only.
+pub fn grid(
+    ui: &mut Ui,
+    m: &Metrics,
+    view: LibraryView,
+    grid: &mut Grid,
+    actions: &mut Vec<Action>,
+) {
+    let Metrics {
+        tile_width,
+        gap,
+        ring,
+        ..
+    } = *m;
+    let cover_height = tile_width / COVER_ASPECT;
+    let tile_height = cover_height + m.title_height;
+    let stride = tile_width + gap;
+    // Each line has room for the ring above and below its tiles.
+    let line_height = tile_height + 2.0 * ring;
+    let pitch = tile_height + gap.max(2.0 * ring);
+    grid.line_height = line_height;
+    grid.pitch = pitch;
+    let follow = std::mem::take(&mut grid.follow);
+    // The area remembers its offset from the grid before this one.
+    let first = grid.laid_out.is_none();
+    let relaid = relaid(&mut grid.laid_out, m);
+    if let Some(ratio) = relaid {
+        grid.scroll.rescale(ratio);
+        grid.follow = true;
+    }
+    let view_height = ui.available_height();
+    grid.scroll.view_height = view_height;
+
+    let list_rect = ui.available_rect_before_wrap();
+    let swiped = match grid.touch.step(ui, list_rect, "grid-swipe", |_| None) {
+        Some((1, by, _)) => {
+            if drag_scroll(&mut grid.scroll.offset, by, grid.scroll.max) {
+                grid.touch.fling = egui::Vec2::ZERO;
+            }
+            Some(grid.scroll.offset)
+        }
+        // A sideways swipe has nothing to scroll, or to fling.
+        _ => {
+            grid.touch.fling.x = 0.0;
+            None
+        }
+    };
+    // Its own offset, apart from the tab's list on the same page.
+    let area = egui::ScrollArea::vertical()
+        .id_salt("grid")
+        .auto_shrink([false, false])
+        .scroll_source(swipe_source())
+        .scroll_bar_visibility(scroll_bar(ui, view.scrollbar));
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    let columns = grid.columns.max(1);
+    let span = follow.then(|| ((grid.index / columns) as f32 * pitch, line_height));
+    let (area, sent) = grid
+        .scroll
+        .apply(area, swiped, relaid.is_some() || first, span, dt);
+
+    let pointer_moved = pointer_moved_since(ui, &mut grid.last_pointer) && grid.touch.idle();
+
+    let wanted = grid
+        .focused_game()
+        .and_then(|id| view.games.get(&id))
+        .and_then(|g| g.animated_cover());
+    play(ui.ctx(), view.covers, &mut grid.playing, wanted);
+    let mut playing = grid.playing.take();
+
+    let lines = grid.lines();
+    let output = area.show(ui, |ui| {
+        // Room under the last line so it can settle at the top like any
+        // other, and no further: one line has nowhere to scroll.
+        let height = lines as f32 * pitch + (view_height - pitch).max(0.0);
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+        // The ring of a tile at either edge reaches into the page margin.
+        ui.set_clip_rect(ui.clip_rect().expand2(vec2(ring, 0.0)));
+        let clip = ui.clip_rect();
+        // Tiles land on the pixels a carousel row's do, which is laid out
+        // from the ring's outer edge.
+        use egui::emath::GuiRounding as _;
+        let pixels = ui.pixels_per_point();
+        let left = (rect.left() - ring).round_to_pixels(pixels) + ring;
+        let first = ((clip.top() - rect.top()) / pitch).floor().max(0.0) as usize;
+        let last = (((clip.bottom() - rect.top()) / pitch).ceil().max(0.0) as usize).min(lines);
+        let shown = first * columns..(last * columns).min(grid.games.len());
+        // Covers a line away load behind the ones shown.
+        let near = first.saturating_sub(1) * columns..((last + 1) * columns).min(grid.games.len());
+        for index in near.filter(|index| !shown.contains(index)) {
+            if let Some(url) = view
+                .games
+                .get(&grid.games[index])
+                .and_then(|g| tile_cover(g))
+            {
+                view.covers.prefetch(ui.ctx(), url);
+            }
+        }
+        for index in shown {
+            let Some(game) = view.games.get(&grid.games[index]) else {
+                continue;
+            };
+            let (row, col) = (index / columns, index % columns);
+            let rect = Rect::from_min_size(
+                pos2(
+                    left + col as f32 * stride,
+                    (rect.top() + row as f32 * pitch).round_to_pixels(pixels) + ring,
+                ),
+                vec2(tile_width, tile_height),
+            );
+            let response = ui.interact(rect, ui.id().with(("tile", index)), Sense::click());
+            if response.hovered() && pointer_moved {
+                actions.push(Action::FocusTile { row, col });
+            }
+            if response.clicked() {
+                actions.push(Action::FocusTile { row, col });
+                actions.push(Action::Activate);
+            }
+            let focused = view.focused && index == grid.index;
+            let animation = if focused { playing.as_mut() } else { None };
+            let tile = Tile {
+                game,
+                focused,
+                installed: view.installed.contains(&game.id),
+                install: view.installs.get(&game.id),
+                updatable: view.updatable.contains(&game.id),
+                mark: view.marks.and_then(|m| m.get(&game.id).copied()),
+            };
+            draw_tile(ui, m, view.covers, rect, cover_height, tile, animation);
+        }
+    });
+    grid.scroll.record(ui.ctx(), &output, sent);
+    grid.playing = playing;
 }
 
 /// Reads this frame's touch drag and fling, returning the vertical offset
 /// and the (row, offset) to force on the scroll areas, if any.
 fn swipe(ui: &mut Ui, rows: &mut Rows, list_rect: Rect) -> (Option<f32>, Option<(usize, f32)>) {
-    let (vscroll, spans) = (rows.vscroll, &rows.row_spans);
+    let (vscroll, spans) = (rows.scroll.offset, &rows.row_spans);
     let moved = rows.touch.step(ui, list_rect, "home-swipe", |pos| {
         let y = pos.y - list_rect.top() + vscroll;
         spans
@@ -1065,10 +1575,10 @@ fn swipe(ui: &mut Ui, rows: &mut Rows, list_rect: Rect) -> (Option<f32>, Option<
     });
     match moved {
         Some((1, by, _)) => {
-            if drag_scroll(&mut rows.vscroll, by, rows.vmax) {
+            if drag_scroll(&mut rows.scroll.offset, by, rows.scroll.max) {
                 rows.touch.fling = egui::Vec2::ZERO;
             }
-            (Some(rows.vscroll), None)
+            (Some(rows.scroll.offset), None)
         }
         Some((_, by, Some(row))) => {
             if drag_scroll(&mut rows.hscroll[row], by, rows.hmax[row]) {
@@ -1169,16 +1679,7 @@ fn draw_tile(
     };
     if !painted {
         let fill = if focused { TILE_HOVER } else { TILE_BG };
-        ui.painter().rect_filled(cover, radius, fill);
-        // No art: the title stands in for it, wrapped inside the cover.
-        let galley = ui.painter().layout(
-            game.title.clone(),
-            FontId::proportional(m.label),
-            DIM,
-            cover.width() - m.space(24.0),
-        );
-        let pos = cover.center() - galley.size() / 2.0;
-        ui.painter().galley(pos, galley, DIM);
+        paint_empty_cover(ui, Some(game), cover, radius, fill);
     }
     if let Some(mark) = mark {
         let inset = m.space(14.0);
@@ -1252,6 +1753,49 @@ fn tile_cover(game: &Game) -> Option<&str> {
     game.still_cover_url
         .as_deref()
         .or(game.cover_url.as_deref())
+}
+
+/// The icon font's glyph for a classification.
+fn empty_cover_glyph(classification: GameClassification) -> char {
+    use GameClassification as C;
+    match classification {
+        C::Assets => '\u{eac7}',
+        C::Book => '\u{eac8}',
+        C::Comic => '\u{eac9}',
+        C::Game => '\u{eaca}',
+        C::GameMod => '\u{eacb}',
+        C::PhysicalGame => '\u{eacd}',
+        C::Soundtrack => '\u{eace}',
+        C::Tool => '\u{eacf}',
+        C::Other | C::Unknown => '\u{eacc}',
+    }
+}
+
+/// Fills `rect` in place of a cover. A game with no cover art gets its
+/// classification's icon; one whose cover is on the way gets the fill alone.
+fn paint_empty_cover(
+    ui: &Ui,
+    game: Option<&Game>,
+    rect: Rect,
+    radius: CornerRadius,
+    fill: Color32,
+) {
+    ui.painter().rect_filled(rect, radius, fill);
+    let Some(game) = game.filter(|g| tile_cover(g).is_none()) else {
+        return;
+    };
+    // The site draws it 120px tall on a 250px cover.
+    let font = FontId::new(
+        rect.height() * 0.48,
+        egui::FontFamily::Name("covers".into()),
+    );
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        empty_cover_glyph(game.classification),
+        font,
+        EMPTY_COVER_ICON,
+    );
 }
 
 /// Paints the cover cropped to fill `rect`, or returns false while it is
@@ -1771,16 +2315,14 @@ pub enum DetailScroll {
     End,
 }
 
-/// Where the open game's page is scrolled, eased with [`glide`] the way
-/// the library's rows are. Kept for one opening of a page.
-#[derive(Debug, Default)]
+/// Where the open game's page is scrolled, eased the way the library's
+/// rows are. Kept for one opening of a page.
+#[derive(Default)]
 pub struct PageScroll {
-    vscroll: f32,
-    vgoal: Option<f32>,
+    scroll: VScroll,
     hscroll: f32,
     hgoal: Option<f32>,
-    /// How far the page and the screenshots can scroll, as last laid out.
-    vmax: f32,
+    /// How far the screenshots can scroll, as last laid out.
     hmax: f32,
     /// Where the screenshots were last drawn on screen.
     strip: Option<Rect>,
@@ -1822,44 +2364,41 @@ pub fn game_detail(
         Some(DetailScroll::Screenshots) => page
             .heading_top
             .map(|top| top.min((page.info_bottom - view_height).max(0.0))),
-        Some(DetailScroll::End) => Some(page.vmax),
+        Some(DetailScroll::End) => Some(page.scroll.max),
         Some(DetailScroll::Shot) | None => None,
     };
     if let Some(goal) = goal {
-        page.vgoal = Some(goal.clamp(0.0, page.vmax)).filter(|&goal| goal != page.vscroll);
+        page.scroll.head_to(goal);
     }
     let strip = page.strip.take();
     let page_rect = ui.available_rect_before_wrap();
     let moved = page.touch.step(ui, page_rect, "game-swipe", |pos| {
         strip.is_some_and(|strip| strip.contains(pos)).then_some(0)
     });
-    // A goal already at the offset makes `glide` send it as is.
+    let mut swiped = None;
     match moved {
         Some((1, by, _)) => {
-            if drag_scroll(&mut page.vscroll, by, page.vmax) {
+            if drag_scroll(&mut page.scroll.offset, by, page.scroll.max) {
                 page.touch.fling = egui::Vec2::ZERO;
             }
-            page.vgoal = Some(page.vscroll);
+            swiped = Some(page.scroll.offset);
         }
         Some((_, by, Some(_))) => {
             if drag_scroll(&mut page.hscroll, by, page.hmax) {
                 page.touch.fling = egui::Vec2::ZERO;
             }
+            // A goal already at the offset makes `glide` send it as is.
             page.hgoal = Some(page.hscroll);
         }
         _ => {}
     }
     let dt = ui.input(|i| i.stable_dt).min(0.1);
-    let mut area = egui::ScrollArea::vertical()
+    let area = egui::ScrollArea::vertical()
         .id_salt(("game", visit))
         .auto_shrink([false, false])
         .scroll_source(swipe_source())
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
-    let mut sent = None;
-    if glide(&mut page.vscroll, &mut page.vgoal, dt) {
-        area = area.vertical_scroll_offset(page.vscroll);
-        sent = Some(page.vscroll);
-    }
+    let (area, sent) = page.scroll.apply(area, swiped, false, None, dt);
     let output = area.show(ui, |ui| {
         ui.push_id(visit, |ui| {
             let page_top = ui.min_rect().top();
@@ -1893,16 +2432,10 @@ pub fn game_detail(
             page.info_bottom = ui.min_rect().bottom() - page_top;
         })
     });
-    page.vscroll = output.state.offset.y;
-    // The area did not land where it was sent: it clamped, so the goal is
-    // out of reach.
-    if sent.is_some_and(|sent| (sent - output.state.offset.y).abs() > 0.5) {
-        page.vgoal = None;
-    }
-    if page.vgoal.is_some() || page.hgoal.is_some() {
+    page.scroll.record(ui.ctx(), &output, sent);
+    if page.hgoal.is_some() {
         ui.ctx().request_repaint();
     }
-    page.vmax = (output.content_size.y - output.inner_rect.height()).max(0.0);
 }
 
 /// What [`page_info`] draws from.
@@ -1947,7 +2480,7 @@ fn game_summary(ui: &mut Ui, m: &Metrics, view: GameView, actions: &mut Vec<Acti
                 || paint_cover(ui, covers, url, Variant::Thumb, cover, radius)
         });
         if !painted {
-            ui.painter().rect_filled(cover, radius, TILE_BG);
+            paint_empty_cover(ui, Some(game), cover, radius, TILE_BG);
         }
         ui.vertical(|ui| {
             ui.set_max_width(width - cover_width - column_gap);
@@ -2956,74 +3489,82 @@ pub fn prompt(
     prompt: &Prompt,
     actions: &mut Vec<Action>,
 ) {
-    modal(ctx, m, screen, page, "prompt", actions, |ui, actions, budget| {
-        // The dialog never outgrows the screen: under the title, the body
-        // and the choices scroll together inside what is left of it.
-        let top = ui.cursor().top();
-        ui.label(
-            egui::RichText::new(&prompt.title)
-                .font(bold(m.dialog))
-                .color(TEXT),
-        );
-        ui.add_space(m.space(10.0));
-        let moved = pointer_moved(ui);
-        let rest = budget - (ui.cursor().top() - top);
-        modal_rest(ui, m, rest, "content", |ui| {
-            if let Some((line, fraction)) = &prompt.progress {
-                ui.label(
-                    egui::RichText::new(line)
-                        .font(FontId::proportional(m.caption))
-                        .color(ACCENT),
-                );
-                ui.add_space(m.space(8.0));
-                let (bar, _) = ui.allocate_exact_size(
-                    vec2(ui.available_width(), progress_height(m)),
-                    Sense::hover(),
-                );
-                progress_bar(ui, bar, *fraction);
-                ui.add_space(m.space(14.0));
-            }
-            if !prompt.body.is_empty() {
-                ui.label(
-                    egui::RichText::new(&prompt.body)
-                        .font(FontId::proportional(m.caption))
-                        .color(DIM),
-                );
-                ui.add_space(m.space(18.0));
-            }
-            // Room for the focus ring, painted outside the pill.
-            ui.add_space(m.ring);
-            let choices = |ui: &mut Ui| {
-                ui.spacing_mut().item_spacing = m.space(1.0) * vec2(12.0, 10.0);
-                for (index, label) in prompt.choices.iter().enumerate() {
-                    let focused = index == prompt.focus;
-                    let primary = prompt.primary == Some(index);
-                    let response = match prompt.details.get(index) {
-                        Some(detail) => choice_card(ui, m, label, detail, focused),
-                        None => pill(ui, m, label, focused, primary),
-                    };
-                    if focused {
-                        ui.scroll_to_rect(response.rect.expand(m.ring), None);
-                    }
-                    if takes_focus(&response, moved, focused) {
-                        actions.push(Action::PromptFocus(index));
-                    }
-                    if response.clicked() {
-                        actions.push(Action::Answer {
-                            prompt: prompt.id,
-                            choice: Some(index),
-                        });
-                    }
+    modal(
+        ctx,
+        m,
+        screen,
+        page,
+        "prompt",
+        actions,
+        |ui, actions, budget| {
+            // The dialog never outgrows the screen: under the title, the body
+            // and the choices scroll together inside what is left of it.
+            let top = ui.cursor().top();
+            ui.label(
+                egui::RichText::new(&prompt.title)
+                    .font(bold(m.dialog))
+                    .color(TEXT),
+            );
+            ui.add_space(m.space(10.0));
+            let moved = pointer_moved(ui);
+            let rest = budget - (ui.cursor().top() - top);
+            modal_rest(ui, m, rest, "content", |ui| {
+                if let Some((line, fraction)) = &prompt.progress {
+                    ui.label(
+                        egui::RichText::new(line)
+                            .font(FontId::proportional(m.caption))
+                            .color(ACCENT),
+                    );
+                    ui.add_space(m.space(8.0));
+                    let (bar, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), progress_height(m)),
+                        Sense::hover(),
+                    );
+                    progress_bar(ui, bar, *fraction);
+                    ui.add_space(m.space(14.0));
                 }
-            };
-            if prompt.stacked {
-                ui.vertical(choices);
-            } else {
-                ui.horizontal_wrapped(choices);
-            }
-            ui.add_space(m.ring);
-        });
-    });
+                if !prompt.body.is_empty() {
+                    ui.label(
+                        egui::RichText::new(&prompt.body)
+                            .font(FontId::proportional(m.caption))
+                            .color(DIM),
+                    );
+                    ui.add_space(m.space(18.0));
+                }
+                // Room for the focus ring, painted outside the pill.
+                ui.add_space(m.ring);
+                let choices = |ui: &mut Ui| {
+                    ui.spacing_mut().item_spacing = m.space(1.0) * vec2(12.0, 10.0);
+                    for (index, label) in prompt.choices.iter().enumerate() {
+                        let focused = index == prompt.focus;
+                        let primary = prompt.primary == Some(index);
+                        let response = match prompt.details.get(index) {
+                            Some(detail) => choice_card(ui, m, label, detail, focused),
+                            None => pill(ui, m, label, focused, primary),
+                        };
+                        if focused {
+                            ui.scroll_to_rect(response.rect.expand(m.ring), None);
+                        }
+                        if takes_focus(&response, moved, focused) {
+                            actions.push(Action::PromptFocus(index));
+                        }
+                        if response.clicked() {
+                            actions.push(Action::Answer {
+                                prompt: prompt.id,
+                                choice: Some(index),
+                            });
+                        }
+                    }
+                };
+                if prompt.stacked {
+                    ui.vertical(choices);
+                } else {
+                    ui.horizontal_wrapped(choices);
+                }
+                ui.add_space(m.ring);
+            });
+        },
+    );
 }
 
 /// How a game runs here, as the player reports it: a rating, then what
@@ -3184,98 +3725,106 @@ pub fn report(
     view: &ReportView,
     actions: &mut Vec<Action>,
 ) {
-    modal(ctx, m, screen, page, "report", actions, |ui, actions, budget| {
-        let top = ui.cursor().top();
-        let title = if view.picked {
-            view.draft.rating.label()
-        } else {
-            "How did it run?"
-        };
-        ui.label(egui::RichText::new(title).font(bold(m.dialog)).color(TEXT));
-        ui.add_space(m.space(4.0));
-        let subtitle = if view.picked && view.draft.rating.asks_flags() {
-            "What went wrong?"
-        } else {
-            view.game.as_str()
-        };
-        subtle_truncated(ui, m, subtitle);
-        ui.add_space(m.space(10.0));
-        // The note stays in view under the scrolling rows.
-        let note = "Includes device details and the game's error output.";
-        let note_height = m.caption + m.space(14.0);
-        let rest = budget - (ui.cursor().top() - top) - note_height;
-        let moved = pointer_moved(ui);
-        let mut row_response = |response: egui::Response, index: usize| {
-            if takes_focus(&response, moved, index == view.focus) {
-                actions.push(Action::ReportFocus(index));
-            }
-            if response.clicked() {
-                actions.push(Action::ReportFocus(index));
-                actions.push(Action::Activate);
-            }
-        };
-        modal_rest(ui, m, rest, ("report", view.picked), |ui| {
-            ui.add_space(m.ring);
-            if !view.picked {
-                ui.spacing_mut().item_spacing = m.space(1.0) * vec2(12.0, 10.0);
-                for (index, rating) in Rating::ALL.iter().enumerate() {
-                    let focused = index == view.focus;
-                    let response = ui
-                        .horizontal(|ui| {
-                            ui.add_space(m.ring);
-                            pill(ui, m, rating.label(), focused, false)
-                        })
-                        .inner;
-                    if focused {
-                        ui.scroll_to_rect(response.rect.expand(m.ring), None);
-                    }
-                    row_response(response, index);
-                }
+    modal(
+        ctx,
+        m,
+        screen,
+        page,
+        "report",
+        actions,
+        |ui, actions, budget| {
+            let top = ui.cursor().top();
+            let title = if view.picked {
+                view.draft.rating.label()
             } else {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let mut index = 0;
-                if view.draft.rating.asks_flags() {
-                    for group in report::FLAG_GROUPS {
-                        group_heading(ui, m, group.label);
-                        for flag in group.flags {
-                            let checked = view.draft.flags.contains(&flag.id);
-                            let response = check_row(
-                                ui,
-                                m,
-                                ("flag", index),
-                                flag.label,
-                                checked,
-                                index == view.focus,
-                            );
-                            row_response(response, index);
-                            index += 1;
-                        }
-                    }
-                    ui.add_space(m.space(16.0));
+                "How did it run?"
+            };
+            ui.label(egui::RichText::new(title).font(bold(m.dialog)).color(TEXT));
+            ui.add_space(m.space(4.0));
+            let subtitle = if view.picked && view.draft.rating.asks_flags() {
+                "What went wrong?"
+            } else {
+                view.game.as_str()
+            };
+            subtle_truncated(ui, m, subtitle);
+            ui.add_space(m.space(10.0));
+            // The note stays in view under the scrolling rows.
+            let note = "Includes device details and the game's error output.";
+            let note_height = m.caption + m.space(14.0);
+            let rest = budget - (ui.cursor().top() - top) - note_height;
+            let moved = pointer_moved(ui);
+            let mut row_response = |response: egui::Response, index: usize| {
+                if takes_focus(&response, moved, index == view.focus) {
+                    actions.push(Action::ReportFocus(index));
                 }
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = m.space(12.0);
-                    ui.add_space(m.ring);
-                    for (offset, label) in ["Send", "Cancel"].iter().enumerate() {
-                        let row = index + offset;
-                        let focused = row == view.focus;
-                        let response = pill(ui, m, label, focused, offset == 0);
+                if response.clicked() {
+                    actions.push(Action::ReportFocus(index));
+                    actions.push(Action::Activate);
+                }
+            };
+            modal_rest(ui, m, rest, ("report", view.picked), |ui| {
+                ui.add_space(m.ring);
+                if !view.picked {
+                    ui.spacing_mut().item_spacing = m.space(1.0) * vec2(12.0, 10.0);
+                    for (index, rating) in Rating::ALL.iter().enumerate() {
+                        let focused = index == view.focus;
+                        let response = ui
+                            .horizontal(|ui| {
+                                ui.add_space(m.ring);
+                                pill(ui, m, rating.label(), focused, false)
+                            })
+                            .inner;
                         if focused {
                             ui.scroll_to_rect(response.rect.expand(m.ring), None);
                         }
-                        row_response(response, row);
+                        row_response(response, index);
                     }
-                });
-            }
-            ui.add_space(m.ring);
-        });
-        ui.add_space(m.space(10.0));
-        ui.label(
-            egui::RichText::new(note)
-                .font(FontId::proportional(m.caption))
-                .color(DIM),
-        );
-    });
+                } else {
+                    ui.spacing_mut().item_spacing.y = 0.0;
+                    let mut index = 0;
+                    if view.draft.rating.asks_flags() {
+                        for group in report::FLAG_GROUPS {
+                            group_heading(ui, m, group.label);
+                            for flag in group.flags {
+                                let checked = view.draft.flags.contains(&flag.id);
+                                let response = check_row(
+                                    ui,
+                                    m,
+                                    ("flag", index),
+                                    flag.label,
+                                    checked,
+                                    index == view.focus,
+                                );
+                                row_response(response, index);
+                                index += 1;
+                            }
+                        }
+                        ui.add_space(m.space(16.0));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = m.space(12.0);
+                        ui.add_space(m.ring);
+                        for (offset, label) in ["Send", "Cancel"].iter().enumerate() {
+                            let row = index + offset;
+                            let focused = row == view.focus;
+                            let response = pill(ui, m, label, focused, offset == 0);
+                            if focused {
+                                ui.scroll_to_rect(response.rect.expand(m.ring), None);
+                            }
+                            row_response(response, row);
+                        }
+                    });
+                }
+                ui.add_space(m.ring);
+            });
+            ui.add_space(m.space(10.0));
+            ui.label(
+                egui::RichText::new(note)
+                    .font(FontId::proportional(m.caption))
+                    .color(DIM),
+            );
+        },
+    );
 }
 
 /// A game's page as a QR code, to open on a phone.
@@ -3381,8 +3930,8 @@ pub fn qr(
 
 /// The pointer's way to the QR code, beside the back button.
 pub fn qr_button(ui: &mut Ui, m: &Metrics) -> egui::Response {
-    let size = m.space(40.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let (rect, response) = header_button(ui, m);
+    let size = rect.width();
     let (fill, edge) = if response.hovered() {
         (SURFACE_HOVER, BORDER_HOVER)
     } else {
@@ -3899,10 +4448,21 @@ fn footer_hints(
     });
 }
 
-/// A round back button with a painted chevron, sized for a fingertip.
+/// The place of a round button in the header: as tall as the tab strip,
+/// so the header keeps its height, and pressed from a little around it,
+/// for a fingertip.
+fn header_button(ui: &mut Ui, m: &Metrics) -> (Rect, egui::Response) {
+    let size = tab_strip_height(ui, m);
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    let id = ui.next_auto_id();
+    ui.skip_ahead_auto_ids(1);
+    let response = ui.interact(rect.expand(m.space(4.0)), id, Sense::click());
+    (rect, response)
+}
+
+/// A round back button with a painted chevron.
 pub fn back_button(ui: &mut Ui, m: &Metrics) -> egui::Response {
-    let size = m.space(40.0);
-    let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
+    let (rect, response) = header_button(ui, m);
     round_chevron(ui, m, rect, response.hovered(), -1.0);
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -4101,13 +4661,113 @@ pub fn logo(ui: &mut Ui, m: &Metrics, glyphs: &Glyphs, shown: bool) -> Option<Re
     Some(rect)
 }
 
+/// The on-screen keyboard, filling the page: the `text` being typed across
+/// the top with a `note` at its right, and the keys under it. A key is
+/// pressed as the finger lands on it.
+pub fn keyboard(
+    ui: &mut Ui,
+    m: &Metrics,
+    keyboard: &Keyboard,
+    text: &str,
+    note: &str,
+    actions: &mut Vec<Action>,
+) {
+    let area = ui.available_rect_before_wrap();
+    let painter = ui.painter().clone();
+    // Square keys: 44 sets of rounded corners are slow to draw.
+    let radius = 0.0;
+    let pad = m.space(14.0);
+    let field = Rect::from_min_size(area.min, vec2(area.width(), m.space(44.0)));
+    painter.rect_filled(field, CornerRadius::same(radius as u8), TILE_BG);
+    let note = painter.layout_no_wrap(note.to_string(), FontId::proportional(m.caption), DIM);
+    let note_left = field.right() - pad - note.size().x;
+    painter.galley(
+        egui::pos2(note_left, field.center().y - note.size().y / 2.0),
+        note,
+        DIM,
+    );
+    let (shown, color) = if text.is_empty() {
+        ("Search your games", DISABLED)
+    } else {
+        (text, TEXT)
+    };
+    let typed = painter.layout_no_wrap(shown.to_string(), bold(m.dialog), color);
+    let cursor = vec2(m.space(3.0), typed.size().y);
+    let gap = m.space(6.0);
+    let room = note_left - pad - field.left() - pad;
+    let width = if text.is_empty() { 0.0 } else { typed.size().x };
+    // The end of a long text stays in view.
+    let left = field.left() + pad - (width + cursor.x + gap - room).max(0.0);
+    let line = field.center().y - typed.size().y / 2.0;
+    let clipped = painter.with_clip_rect(Rect::from_min_max(
+        egui::pos2(field.left() + pad, field.top()),
+        egui::pos2(field.left() + pad + room, field.bottom()),
+    ));
+    // The hint follows the cursor; typed text leads it.
+    let after = if text.is_empty() { cursor.x + gap } else { 0.0 };
+    clipped.galley(egui::pos2(left + after, line), typed, color);
+    clipped.rect_filled(
+        Rect::from_min_size(egui::pos2(left + width, line), cursor),
+        0.0,
+        ACCENT,
+    );
+
+    let top = field.bottom() + m.space(12.0);
+    let cols = crate::keyboard::COLS as f32;
+    let rows = crate::keyboard::ROWS as f32;
+    let key_width = (area.width() - gap * (cols - 1.0)) / cols;
+    let key_height = ((area.bottom() - top - gap * (rows - 1.0)) / rows).min(key_width * 1.25);
+    let pressed = ui.input(|i| i.pointer.any_pressed());
+    for (key, row, cols) in keyboard.keys() {
+        let rect = Rect::from_min_size(
+            egui::pos2(
+                area.left() + cols.start as f32 * (key_width + gap),
+                top + row as f32 * (key_height + gap),
+            ),
+            vec2(cols.len() as f32 * (key_width + gap) - gap, key_height),
+        );
+        let response = ui.allocate_rect(rect, Sense::click());
+        if pressed && response.is_pointer_button_down_on() {
+            actions.push(Action::KeyboardKey {
+                row,
+                col: cols.start,
+            });
+        }
+        let focused = keyboard.has_focus(row, &cols);
+        let fill = if focused { TILE_HOVER } else { TILE_BG };
+        let flash = keyboard.flash(row, &cols);
+        if flash > 0.0 {
+            ui.ctx().request_repaint();
+        }
+        let fill = fill.lerp_to_gamma(FILTER_BORDER, flash);
+        painter.rect_filled(rect, CornerRadius::same(radius as u8), fill);
+        if focused {
+            focus_ring(ui, rect, [radius; 4], m);
+        }
+        let (label, font) = match key {
+            Key::Char(c) => (c.to_string(), bold(m.dialog)),
+            Key::Symbols if keyboard.symbols => ("abc".to_string(), bold(m.button)),
+            Key::Symbols => ("#+=".to_string(), bold(m.button)),
+            Key::Space => ("Space".to_string(), bold(m.button)),
+            Key::Delete => ("Del".to_string(), bold(m.button)),
+            Key::Done => ("Done".to_string(), bold(m.button)),
+        };
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            font,
+            TEXT,
+        );
+    }
+}
+
 /// A handheld's second screen: the logo on the page's background.
-pub fn second_screen(ui: &mut Ui, glyphs: &Glyphs) {
+/// Returns where the logo sits.
+pub fn second_screen(ui: &mut Ui, glyphs: &Glyphs) -> Option<Rect> {
     let screen = ui.max_rect();
     ui.painter().rect_filled(screen, 0.0, BG);
-    let Some(texture) = glyphs.logo() else {
-        return;
-    };
+    let texture = glyphs.logo()?;
     let size = texture.size_vec2();
     let width = (screen.width() * 0.4).round();
     let rect = Rect::from_center_size(screen.center(), vec2(width, width * size.y / size.x));
@@ -4117,6 +4777,7 @@ pub fn second_screen(ui: &mut Ui, glyphs: &Glyphs) {
         Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
         Color32::WHITE,
     );
+    Some(rect)
 }
 
 /// The strip's height, for the page that hides it.
@@ -4136,8 +4797,10 @@ pub fn tab_strip(
     m: &Metrics,
     glyphs: &Glyphs,
     mode: InputMode,
-    active: Tab,
+    active: Option<Tab>,
     downloading: usize,
+    // The bumpers switch tabs; dimmed while they do something else.
+    bumpers: bool,
 ) -> Option<Tab> {
     let mut picked = None;
     // A row of the strip's full height from the start, so the glyph placed
@@ -4160,15 +4823,17 @@ pub fn tab_strip(
                         17.0
                     };
                     let size = m.icon(base).min(text_height + 2.0 * tab_pad_y(m));
+                    let tint = if bumpers { 255 } else { 50 };
                     ui.add(
                         egui::Image::new(egui::load::SizedTexture::from_handle(texture))
-                            .fit_to_exact_size(vec2(size, size)),
+                            .fit_to_exact_size(vec2(size, size))
+                            .tint(Color32::from_white_alpha(tint)),
                     );
                 }
             };
             glyph(ui, Glyph::TabLeft);
             for tab in Tab::ALL {
-                let selected = tab == active;
+                let selected = Some(tab) == active;
                 let color = if selected { TEXT } else { DIM };
                 let galley =
                     ui.painter()
@@ -4394,7 +5059,7 @@ pub fn downloads(
                 if !url.is_some_and(|url| {
                     paint_cover(ui, view.covers, url, Variant::Thumb, thumb, radius)
                 }) {
-                    ui.painter().rect_filled(thumb, radius, TILE_HOVER);
+                    paint_empty_cover(ui, row.game, thumb, radius, TILE_HOVER);
                 }
 
                 // Buttons hug the right edge; the first one is leftmost.
@@ -4462,7 +5127,8 @@ pub fn downloads(
 
 #[cfg(test)]
 mod tests {
-    use super::{Rows, Section};
+    use super::{Grid, Rows, Section, Tiles};
+    use crate::actions::Direction;
 
     fn section(games: &[i64]) -> Section {
         Section {
@@ -4492,5 +5158,46 @@ mod tests {
         rows.row = 3;
         rows.settle_on_game();
         assert_eq!(rows.row, 3);
+    }
+
+    #[test]
+    fn grid_focus_keeps_its_column_between_lines() {
+        let mut grid = Grid::default();
+        // 1 2 3
+        // 4 5 6
+        // 7
+        grid.set(&[1, 2, 3, 4, 5, 6, 7], 3);
+        assert!(grid.at_top());
+        grid.move_focus(Direction::Right);
+        grid.move_focus(Direction::Right);
+        grid.move_focus(Direction::Right);
+        assert_eq!(grid.focused_game(), Some(3));
+        grid.move_focus(Direction::Down);
+        assert_eq!(grid.focused_game(), Some(6));
+        assert!(!grid.at_top());
+        grid.move_focus(Direction::Down);
+        assert_eq!(grid.focused_game(), Some(7));
+        grid.move_focus(Direction::Left);
+        assert_eq!(grid.focused_game(), Some(7));
+        grid.move_focus(Direction::Up);
+        assert_eq!(grid.focused_game(), Some(4));
+        grid.move_focus(Direction::End);
+        assert_eq!(grid.focused_game(), Some(6));
+        grid.focus_top();
+        assert_eq!(grid.focused_game(), Some(3));
+    }
+
+    #[test]
+    fn grid_focus_stays_on_its_game_when_the_games_change() {
+        let mut grid = Grid::default();
+        grid.set(&[1, 2, 3, 4], 2);
+        grid.focus_tile(1, 1);
+        assert_eq!(grid.focused_game(), Some(4));
+        grid.set(&[9, 4, 1], 3);
+        assert_eq!(grid.focused_game(), Some(4));
+        assert_eq!(grid.beside(4, 1), Some(1));
+        assert_eq!(grid.beside(4, -1), Some(9));
+        grid.set(&[9], 3);
+        assert_eq!(grid.focused_game(), Some(9));
     }
 }
