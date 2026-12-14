@@ -10,51 +10,42 @@
 //! onto a CRTC with no framebuffer fails (`EBUSY`) forever. So the CRTCs
 //! are read before the handover and set again after it where they differ.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-/// Set while a [`Handover`] has the screen given away: a flip then fails,
-/// so the host draws nothing until it is back.
-static HANDED_OVER: AtomicBool = AtomicBool::new(false);
+/// SDL must finish swapping both panels before we release DRM master.
+/// The game holds this lock until the original display state is restored.
+static DISPLAY: Mutex<()> = Mutex::new(());
 
-/// Whether the screen is a game's now; the host skips drawing while it is.
 #[cfg(feature = "sdl-host")]
-pub fn handed_over() -> bool {
-    HANDED_OVER.load(Ordering::SeqCst)
+pub fn try_frame() -> Option<MutexGuard<'static, ()>> {
+    match DISPLAY.try_lock() {
+        Ok(frame) => Some(frame),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+        Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+    }
 }
 
-/// Held for a launch; the screen is zitch's again at [`Handover::end`],
-/// or when it drops.
 #[must_use]
 pub struct Handover {
-    /// What to put back, taken by the first [`Handover::end`].
-    saved: Mutex<Option<kms::Saved>>,
+    saved: Option<kms::Saved>,
+    _display: Option<MutexGuard<'static, ()>>,
 }
 
 impl Handover {
     pub(super) fn begin(release: bool) -> Self {
-        let saved = release.then(kms::release);
-        if saved.is_some() {
-            HANDED_OVER.store(true, Ordering::SeqCst);
-        }
-        Handover {
-            saved: Mutex::new(saved),
-        }
-    }
-
-    /// Takes the screen back, before zitch draws again. Once.
-    pub fn end(&self) {
-        let saved = self.saved.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(saved) = saved {
-            kms::reclaim(saved);
-            HANDED_OVER.store(false, Ordering::SeqCst);
+        let display = release.then(|| DISPLAY.lock().unwrap_or_else(|p| p.into_inner()));
+        Self {
+            saved: release.then(kms::release),
+            _display: display,
         }
     }
 }
 
 impl Drop for Handover {
     fn drop(&mut self) {
-        self.end();
+        if let Some(saved) = self.saved.take() {
+            kms::reclaim(saved);
+        }
     }
 }
 
@@ -169,17 +160,27 @@ mod kms {
         Saved { cards, crtcs }
     }
 
+    /// Allow time for the display driver to release the game's DRM master.
+    const RECLAIM_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
     pub(super) fn reclaim(saved: Saved) {
         // Duplicates of one open card share its master, so the first that
         // takes it is the one to work through.
-        let Some(card) = saved
-            .cards
-            .iter()
-            .map(|&fd| Card(fd))
-            .find(|card| card.acquire_master_lock().is_ok())
-        else {
-            log::warn!("could not take DRM master back");
-            return;
+        let deadline = std::time::Instant::now() + RECLAIM_WAIT;
+        let card = loop {
+            if let Some(card) = saved
+                .cards
+                .iter()
+                .map(|&fd| Card(fd))
+                .find(|card| card.acquire_master_lock().is_ok())
+            {
+                break card;
+            }
+            if std::time::Instant::now() >= deadline {
+                log::warn!("could not take DRM master back");
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
         };
         log::info!("took DRM master on fd {}", card.0);
         for crtc in &saved.crtcs {
@@ -220,6 +221,15 @@ mod tests {
     use std::path::Path;
 
     use super::kms::is_card;
+
+    #[cfg(feature = "sdl-host")]
+    #[test]
+    fn frames_skip_the_handover_and_resume_afterwards() {
+        let display = super::DISPLAY.lock().unwrap();
+        assert!(super::try_frame().is_none());
+        drop(display);
+        assert!(super::try_frame().is_some());
+    }
 
     #[test]
     fn card_nodes_only() {

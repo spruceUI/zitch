@@ -288,7 +288,10 @@ pub fn run(
     // Background frames owed to the first screen while the second has
     // the intro, enough to fill a fresh window's buffers.
     let mut dark_owed = Second::FRESH;
-    if slow_small_triangles(&renderer, &version) {
+    if crate::handheld::firmware().is_some_and(|f| !f.smooth_edges()) {
+        log::info!("edge smoothing is off on this firmware");
+        ctx.tessellation_options_mut(|o| o.feathering = false);
+    } else if slow_small_triangles(&renderer, &version) {
         log::info!("{renderer} on {version} is slow with small triangles; edge smoothing is off");
         ctx.tessellation_options_mut(|o| o.feathering = false);
     }
@@ -512,8 +515,13 @@ pub fn run(
                 log::warn!("opening {}: {error}", url.url);
             }
         }
-        // Handed over, the screen is a game's and a flip would fail.
-        if (hidden || crate::handheld::handed_over()) && !close {
+        // Keep processing input and backend events while the game owns the
+        // panels. Hold the display across both swaps when drawing a frame.
+        let frame = crate::handheld::try_frame();
+        if frame.is_none() && close {
+            break;
+        }
+        if (hidden && !close) || frame.is_none() {
             keep_textures(&mut painter, &textures_delta);
             continue;
         }

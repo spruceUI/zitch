@@ -9,7 +9,6 @@
 pub mod types;
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -78,15 +77,7 @@ struct ListenTcp {
 }
 
 impl Daemon {
-    /// `env` is added to the daemon's environment, and so to every
-    /// game it launches.
-    pub fn spawn(
-        butler: &Path,
-        dbpath: &Path,
-        api_url: &str,
-        env: &[(String, OsString)],
-        low_power: bool,
-    ) -> Result<Self> {
+    pub fn spawn(butler: &Path, dbpath: &Path, api_url: &str, low_power: bool) -> Result<Self> {
         if let Some(parent) = dbpath.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
@@ -110,7 +101,6 @@ impl Daemon {
             command.arg("--low-power");
         }
         let mut child = command
-            .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -261,6 +251,10 @@ impl Cancel {
 }
 
 impl Client {
+    pub fn is_closed(&self) -> bool {
+        self.inbox.lock().closed
+    }
+
     pub fn cancel_handle(&self) -> std::io::Result<Cancel> {
         let stream = self.writer.lock().unwrap_or_else(|p| p.into_inner());
         stream.try_clone().map(Cancel)
@@ -290,6 +284,27 @@ impl Client {
     pub fn connect(daemon: &Daemon) -> Result<Self> {
         let stream = TcpStream::connect(&daemon.address)
             .with_context(|| format!("connecting to butlerd at {}", daemon.address))?;
+        let client = Self::from_stream(stream)?;
+        let ok = client.call(types::MetaAuthenticateParams {
+            secret: daemon.secret.clone(),
+        })?;
+        if !ok.ok {
+            bail!("butlerd refused the secret");
+        }
+        Ok(client)
+    }
+
+    #[cfg(test)]
+    pub fn test_pair() -> (Self, TcpStream) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (
+            Self::from_stream(stream).unwrap(),
+            listener.accept().unwrap().0,
+        )
+    }
+
+    fn from_stream(stream: TcpStream) -> Result<Self> {
         stream.set_nodelay(true)?;
         let reader = stream.try_clone()?;
         let inbox: Arc<Inbox> = Arc::default();
@@ -298,18 +313,11 @@ impl Client {
             .name("butlerd-reader".into())
             .spawn(move || read_loop(reader, &reader_inbox))
             .expect("spawning butlerd reader");
-        let client = Self {
+        Ok(Self {
             writer: Mutex::new(stream),
             inbox,
             next_id: AtomicU64::new(1),
-        };
-        let ok = client.call(types::MetaAuthenticateParams {
-            secret: daemon.secret.clone(),
-        })?;
-        if !ok.ok {
-            bail!("butlerd refused the secret");
-        }
-        Ok(client)
+        })
     }
 
     /// Sends a request and blocks until its reply arrives. Server requests

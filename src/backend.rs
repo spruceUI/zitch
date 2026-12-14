@@ -8,7 +8,6 @@
 //! after a restart, and ordering.
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -19,21 +18,22 @@ use anyhow::{Context, Result, anyhow, bail};
 
 use crate::butlerd::types::{
     AcceptLicenseResult, AllowSandboxSetupResult, AnyNotification, AnyServerRequest,
-    CheckUpdateParams, Code, CollectionGamesFilters, DownloadReason, DownloadsClearFinishedParams,
-    DownloadsDiscardParams, DownloadsDriveCancelParams, DownloadsDriveParams, DownloadsListParams,
-    DownloadsRetryParams, FetchCaveParams, FetchCavesParams, FetchCollectionGamesParams,
+    CavesGetSettingsParams, CheckUpdateParams, Code, CollectionGamesFilters, DownloadReason,
+    DownloadsClearFinishedParams, DownloadsDiscardParams, DownloadsDriveCancelParams,
+    DownloadsDriveParams, DownloadsListParams, DownloadsRetryParams, ExternalLaunchResult,
+    ExternalLaunchWaitResult, FetchCaveParams, FetchCavesParams, FetchCollectionGamesParams,
     FetchGameUploadsParams, FetchProfileCollectionsParams, FetchProfileOwnedKeysParams,
     InstallLocationsAddParams, InstallLocationsListParams, InstallQueueParams,
-    LaunchGetTargetsParams, LaunchParams, LaunchStrategy, LogLevel,
+    LaunchExternalParams, LaunchInspectParams, LaunchParams, LogLevel,
     NetworkSetSimulateOfflineParams, PickManifestActionResult, PrereqsFailedResult,
     ProfileForgetParams, ProfileListParams, ProfileLoginWithAPIKeyParams,
     ProfileLoginWithDeviceCancelParams, ProfileLoginWithDeviceParams,
     ProfileLoginWithDeviceRequestDeviceInfoResult, ProfileLoginWithDeviceResult,
-    ProfileUseSavedLoginParams, RuntimeLaunchResult, SearchLocalKind, SearchLocalParams,
-    ShellLaunchResult, URLLaunchResult, UninstallPerformParams, Upload, VersionGetParams,
-    VersionGetResult,
+    ProfileUseSavedLoginParams, SearchLocalKind, SearchLocalParams, ShellLaunchResult,
+    URLLaunchResult, UninstallPerformParams, Upload, VersionGetParams, VersionGetResult,
 };
 use crate::butlerd::{Cancel, Client, Daemon, Incoming, is_offline, rpc_code};
+use crate::handheld::LaunchChoice;
 use crate::model::{
     Cave, Collection, CollectionGames, Download, DownloadProgress, Game, GameUpdate, LaunchFailure,
     Launched, Profile, Prompt, PromptOrigin, UploadExt, UserExt, game_price,
@@ -57,9 +57,6 @@ pub struct Config {
     pub install_dir: PathBuf,
     /// Where butler keeps prerequisite installers (DirectX, .NET, ...).
     pub prereqs_dir: PathBuf,
-    /// Variables for the games butler launches, on top of our own. On a
-    /// handheld this is what routes their SDL to the screen (`handheld::game_env`).
-    pub game_env: Vec<(String, OsString)>,
     /// Start butler with `--low-power`. Only for a butler we ship, since
     /// one older than the flag refuses to start with it.
     pub low_power: bool,
@@ -385,21 +382,22 @@ fn butler_version_label(version: &VersionGetResult) -> String {
 }
 
 impl Config {
-    fn spawn_daemon(&self) -> Result<Daemon> {
-        Daemon::spawn(
-            &self.butler,
-            &self.dbpath,
-            &self.api_url,
-            &self.game_env,
-            self.low_power,
-        )
+    fn spawn_daemon(&self) -> Result<(Daemon, Client)> {
+        let daemon = Daemon::spawn(&self.butler, &self.dbpath, &self.api_url, self.low_power)?;
+        let client = Client::connect(&daemon)?;
+        // Apply daemon-wide settings before other workers can connect.
+        if self.simulate_offline {
+            client.call(NetworkSetSimulateOfflineParams { enabled: true })?;
+            log::info!("butler is simulating being offline");
+        }
+        Ok((daemon, client))
     }
 }
 
 fn run(config: Config, emit: &Emitter, commands: mpsc::Receiver<Command>) -> Result<()> {
     emit.status("Starting butler");
-    let link: Link = Arc::new(Mutex::new(Arc::new(config.spawn_daemon()?)));
-    let mut client = connect(&link)?;
+    let (daemon, mut client) = config.spawn_daemon()?;
+    let link: Link = Arc::new(Mutex::new(Arc::new(daemon)));
     emit.status(format!(
         "Connected to butlerd at {}",
         current(&link).address
@@ -407,10 +405,6 @@ fn run(config: Config, emit: &Emitter, commands: mpsc::Receiver<Command>) -> Res
     match client.call(VersionGetParams {}) {
         Ok(version) => emit.send(Event::ButlerVersion(butler_version_label(&version))),
         Err(error) => log::warn!("butler version: {error:#}"),
-    }
-    if config.simulate_offline {
-        client.call(NetworkSetSimulateOfflineParams { enabled: true })?;
-        log::info!("butler is simulating being offline");
     }
 
     let config = Arc::new(config);
@@ -582,30 +576,17 @@ impl Session<'_> {
             return None;
         }
         self.emit.status("butler exited; restarting");
-        // Until a fresh daemon is up and connected; a daemon that came up
-        // but could not be reached is replaced along with the old client.
         loop {
-            let daemon = match self.config.spawn_daemon() {
-                Ok(daemon) => daemon,
-                Err(error) => {
-                    self.emit
-                        .send(Event::Error(format!("restarting butler: {error:#}")));
-                    if wait_to_retry(self.commands) {
-                        return Some(SessionEnd::Shutdown);
-                    }
-                    continue;
-                }
-            };
-            *self.link.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(daemon);
-            match connect(self.link) {
-                Ok(client) => {
+            match self.config.spawn_daemon() {
+                Ok((daemon, client)) => {
+                    *self.link.lock().unwrap_or_else(|p| p.into_inner()) = Arc::new(daemon);
                     *self.client = client;
                     break;
                 }
                 Err(error) => {
                     self.emit
-                        .send(Event::Error(format!("reconnecting to butler: {error:#}")));
-                    if wait_to_retry(self.commands) {
+                        .send(Event::Error(format!("restarting butler: {error:#}")));
+                    if wait_to_retry(self.commands, &self.launches) {
                         return Some(SessionEnd::Shutdown);
                     }
                 }
@@ -699,8 +680,6 @@ impl Session<'_> {
             Command::Report(report) => self.report(*report),
             Command::QuitGame { cave_id } => {
                 self.launches.quit(&cave_id);
-                // A payload the firmware runs is our own child, not butler's.
-                crate::handheld::stop();
             }
             Command::CollectionsWanted(ids) => {
                 *self
@@ -900,13 +879,9 @@ impl Session<'_> {
                 }
             },
             move |client, emit| {
-                let handover = std::cell::OnceCell::new();
                 // Every way out undoes what starting did.
                 let finish = |emit: &Emitter, outcome: Launched, run: Option<Run>| {
                     launches.forget(&cave_id);
-                    if let Some(handover) = handover.get() {
-                        crate::handheld::Handover::end(handover);
-                    }
                     crate::handheld::game_ended();
                     emit.send(Event::LaunchFinished {
                         cave_id: cave_id.clone(),
@@ -925,8 +900,6 @@ impl Session<'_> {
                         return Ok(());
                     }
                 };
-                // The pick is drawn, so the screen goes only after it.
-                let _ = handover.set(crate::handheld::hand_over());
                 let quit = launches.track(&cave_id, client)?;
                 let (result, run) = launch(
                     client,
@@ -934,23 +907,20 @@ impl Session<'_> {
                     &prompts,
                     profile_id,
                     &cave_id,
-                    target.as_deref(),
+                    target.as_ref(),
                     &name,
                     emit,
                     &quit,
                 );
-                // Play time and last-played change with every run. A quit
-                // closed this connection, so the refresh takes a new one.
-                let fresh;
-                let client = if quit.load(Ordering::Relaxed) {
-                    fresh = connect(&link).context("reconnecting after the quit")?;
-                    &fresh
+                // Desktop quits close the connection. Handhelds finish the
+                // wait callback on the same connection after stopping the game.
+                if client.is_closed() || quit.load(Ordering::Relaxed) {
+                    if let Ok(fresh) = connect(&link) {
+                        refresh_caves(&fresh, emit);
+                    }
                 } else {
-                    client
-                };
-                refresh_caves(client, emit);
-                // Ending the connection is how the user quits; the call's
-                // failure is then the expected outcome.
+                    refresh_caves(client, emit);
+                }
                 let outcome = match result {
                     Err(failure) if !quit.load(Ordering::Relaxed) => {
                         log::warn!("launch failed: {}", failure.message);
@@ -961,7 +931,7 @@ impl Session<'_> {
                     }
                     _ => Launched::Ran,
                 };
-                finish(emit, outcome, Some(run));
+                finish(emit, outcome, (run != Run::default()).then_some(run));
                 Ok(())
             },
         );
@@ -1039,11 +1009,15 @@ impl Session<'_> {
 
 /// Pauses before another go at bringing butler back. True when the app is
 /// shutting down instead.
-fn wait_to_retry(commands: &mpsc::Receiver<Command>) -> bool {
-    matches!(
-        commands.recv_timeout(RESPAWN_DELAY),
-        Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected)
-    )
+fn wait_to_retry(commands: &mpsc::Receiver<Command>, launches: &Launches) -> bool {
+    match commands.recv_timeout(RESPAWN_DELAY) {
+        Ok(Command::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => true,
+        Ok(Command::QuitGame { cave_id }) => {
+            launches.quit(&cave_id);
+            false
+        }
+        _ => false,
+    }
 }
 
 /// Keeps one `Downloads.Drive` call up for the life of the process, on its
@@ -1306,7 +1280,7 @@ impl Launches {
     }
 
     /// Registers the connection carrying `cave_id`'s launch. Returns the
-    /// flag that `quit` sets, so the thread knows the drop was asked for.
+    /// flag that `quit` sets to distinguish deliberate quits from crashes.
     fn track(&self, cave_id: &str, client: &Client) -> Result<Arc<AtomicBool>> {
         let quit = Arc::new(AtomicBool::new(false));
         let cancel = client
@@ -1347,7 +1321,9 @@ impl Launches {
             Some((cancel, quit)) => {
                 log::info!("quitting {cave_id}");
                 quit.store(true, Ordering::Relaxed);
-                cancel.cancel();
+                if !crate::handheld::available() || !crate::handheld::stop() {
+                    cancel.cancel();
+                }
             }
             None => {
                 inner.pending.insert(cave_id.to_string());
@@ -1361,21 +1337,16 @@ const LAUNCH_LOG_TAIL: usize = 40;
 
 /// What Play does once butler has said what the install holds.
 enum Plan {
-    /// Let butler launch it. On a handheld a payload the firmware runs is named
-    /// by path, and comes back to us as a `RuntimeLaunch` request.
+    /// Desktop leaves target selection to Butler.
     Launch {
-        target: Option<String>,
+        target: Option<LaunchChoice>,
         name: String,
     },
     /// The user dismissed the pick between several choices.
     Cancelled,
 }
 
-/// On a handheld, which of the install's contents to launch: a Linux build
-/// that can reach the screen, which butler launches through the SDL
-/// shim, or a ROM, cart or `.love` the firmware runs. The user picks
-/// when there are several. When nothing can run, the first reason why is
-/// the failure. Elsewhere butler chooses on its own.
+/// On handhelds choose a compatible entry locally before starting a session.
 fn plan_launch(
     client: &Client,
     prompts: &Prompts,
@@ -1405,39 +1376,42 @@ fn plan_launch(
         .as_ref()
         .map_or("itch.io", |g| g.title.as_str())
         .to_string();
-    let get_targets = || {
+    let settings = client
+        .call(CavesGetSettingsParams {
+            cave_id: cave_id.into(),
+        })
+        .map_err(|error| launch_failure(&error))?
+        .settings;
+    if settings.sandbox == Some(true) {
+        return Err(failure(
+            "This game requires a sandbox, which this device cannot provide".into(),
+        ));
+    }
+    let inspect = || {
         client
-            .call(LaunchGetTargetsParams {
-                cave_id: cave_id.to_string(),
-                runtimes: Some(crate::handheld::runtimes()),
+            .call(LaunchInspectParams {
+                cave_id: cave_id.into(),
                 deep_probe: Some(true),
-                unpacked_app_images: Some(crate::handheld::available()),
             })
-            .map(|r| r.targets)
             .map_err(|error| launch_failure(&error))
     };
-    let mut targets = get_targets()?;
-    let appimages = crate::handheld::appimages(&targets);
-    if !appimages.is_empty() {
-        for appimage in &appimages {
-            let file = appimage
-                .file_name()
-                .map(|f| f.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            emit.status(format!("Unpacking {file}"));
-            log::info!("unpacking {}", appimage.display());
-            crate::handheld::unpack(appimage).map_err(|error| failure(format!("{error:#}")))?;
-        }
-        // The unpacked tree is new content for butler to find.
-        targets = get_targets()?;
-    }
+    let mut scan = inspect()?;
+    let mut changed = false;
 
-    let (mut choices, unrunnable) = crate::handheld::launch_choices(&targets);
+    for image in crate::handheld::appimages(&scan) {
+        emit.status(format!(
+            "Checking {}",
+            image.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        changed |=
+            crate::handheld::unpack(&image).map_err(|error| failure(format!("{error:#}")))?;
+    }
+    if changed {
+        scan = inspect()?;
+    }
+    let (mut choices, reasons) = crate::handheld::launch_choices(&scan);
     if choices.is_empty() {
-        return match unrunnable.into_iter().next() {
-            Some(reason) => Err(failure(reason)),
-            None => Ok(Plan::Launch { target: None, name }),
-        };
+        return Err(failure(reasons.join("\n")));
     }
 
     let index = if choices.len() == 1 {
@@ -1450,17 +1424,12 @@ fn plan_launch(
         }
     };
     Ok(Plan::Launch {
-        target: Some(choices.swap_remove(index).target),
+        target: Some(choices.swap_remove(index)),
         name,
     })
 }
 
-/// Runs a game and stays in the call until it exits, answering whatever
-/// butler asks along the way. A failure carries the tail of what butler
-/// logged at error level, which is where the game's stderr ends up.
-/// `target` names a launch target by path, as `Launch.GetTargets` gave
-/// it; `name` is the game's title, for what the firmware shows while a
-/// payload of ours runs. Comes back with what was seen of the run.
+/// Run one launch conversation and retain diagnostics for the game page.
 #[allow(clippy::too_many_arguments)]
 fn launch(
     client: &Client,
@@ -1468,14 +1437,13 @@ fn launch(
     prompts: &Prompts,
     profile_id: i64,
     cave_id: &str,
-    target: Option<&str>,
+    target: Option<&LaunchChoice>,
     name: &str,
     emit: &Emitter,
     quit: &AtomicBool,
 ) -> (Result<(), LaunchFailure>, Run) {
     let mut errors: std::collections::VecDeque<String> = Default::default();
-    let run = std::cell::RefCell::new(Run::default());
-    let started = std::cell::Cell::new(None);
+    let mut run = Run::default();
     let launching = LaunchCall {
         client,
         config,
@@ -1485,45 +1453,100 @@ fn launch(
         target,
         name,
         emit,
-        run: &run,
-        started: &started,
         quit,
     };
-    let result = launching.run(|line| {
+    let result = launching.run(&mut run, |line| {
         if errors.len() == LAUNCH_LOG_TAIL {
             errors.pop_front();
         }
         errors.push_back(line);
     });
-    let mut run = run.into_inner();
-    run.seconds = started.get().map(|at: Instant| at.elapsed().as_secs());
-    if run.strategy == Some(Strategy::Native) {
-        run.launch_target = target.map(|t| format!("native {t}"));
-        // butler logs a native game's stderr at error level.
-        let lines: Vec<&str> = errors.iter().map(String::as_str).collect();
-        run.stderr_tail =
-            crate::report::tail(&lines.join("\n"), crate::report::STDERR_TAIL).to_string();
+    if target.is_none() && run.strategy == Some(Strategy::Native) {
+        // Butler sends a supervised native game's stderr as error logs.
+        let lines: Vec<_> = errors.iter().map(String::as_str).collect();
+        run.stderr_tail = crate::report::tail(&lines.join("\n"), crate::report::STDERR_TAIL).into();
+    } else if result.is_err() {
+        errors.extend(run.stderr_tail.lines().map(str::to_owned));
     }
     let result = result.map_err(|error| LaunchFailure {
         log: errors
             .into_iter()
             .filter(|l| !l.starts_with("Relaying launch failure") && !l.starts_with("Had error"))
             .collect(),
-        ..launch_failure(&error)
+        message: if target.is_some() {
+            format!("{error:#}")
+        } else {
+            error.root_cause().to_string()
+        },
     });
     (result, run)
 }
 
-/// A launch failure in butler's own words: the innermost error, less the
-/// wrapping our own reply to a RuntimeLaunch comes back in.
 fn launch_failure(error: &anyhow::Error) -> LaunchFailure {
     LaunchFailure {
-        message: error
-            .root_cause()
-            .to_string()
-            .trim_start_matches("json-rpc2: error 500: ")
-            .to_string(),
+        message: error.root_cause().to_string(),
         log: Vec::new(),
+    }
+}
+
+/// Keep even an immediate exit until Butler asks for ExternalLaunch.Wait.
+struct GameWorker {
+    thread: std::thread::JoinHandle<(Run, Result<()>, Instant)>,
+    started: Instant,
+    _display: crate::handheld::Handover,
+}
+
+impl GameWorker {
+    fn start(
+        choice: &LaunchChoice,
+        params: crate::butlerd::types::ExternalLaunchParams,
+        name: &str,
+        emit: &Emitter,
+        quit: &AtomicBool,
+        run: &mut Run,
+    ) -> Result<Self> {
+        choice.validate(&params)?;
+        if quit.load(Ordering::Relaxed) {
+            bail!("launch cancelled");
+        }
+        let name = name.to_string();
+        let content = choice.content.clone();
+        emit.send(Event::LaunchRunning);
+        let display = crate::handheld::hand_over();
+        let (tx, rx) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("game".into())
+            .spawn(move || {
+                let mut run = Run::default();
+                let result = crate::handheld::launch(&name, &content, &params, &tx, &mut run);
+                (run, result, Instant::now())
+            })?;
+        match rx.recv() {
+            Ok(started) => Ok(Self {
+                thread,
+                started,
+                _display: display,
+            }),
+            Err(_) => {
+                // A failed spawn has no Wait callback to collect its diagnostics.
+                let (attempt, result, _) =
+                    thread.join().map_err(|_| anyhow!("game worker panicked"))?;
+                *run = attempt;
+                result?;
+                bail!("game exited before reporting startup")
+            }
+        }
+    }
+
+    /// Keep the display until the child exits, even if Butler went away.
+    fn wait(self, run: &mut Run) -> Result<()> {
+        let (mut seen, result, ended) = self
+            .thread
+            .join()
+            .map_err(|_| anyhow!("game worker panicked"))?;
+        seen.seconds = Some(ended.duration_since(self.started).as_secs());
+        *run = seen;
+        result
     }
 }
 
@@ -1535,21 +1558,17 @@ struct LaunchCall<'a> {
     prompts: &'a Prompts,
     profile_id: i64,
     cave_id: &'a str,
-    target: Option<&'a str>,
+    target: Option<&'a LaunchChoice>,
     name: &'a str,
     emit: &'a Emitter,
-    /// Filled in as the launch goes.
-    run: &'a std::cell::RefCell<Run>,
-    /// When the game came up.
-    started: &'a std::cell::Cell<Option<Instant>>,
-    /// Set when the user ended the run by closing the connection.
+    /// Set when the user asks to quit the game.
     quit: &'a AtomicBool,
 }
 
 impl LaunchCall<'_> {
     /// Makes the `Launch` call and stays in it until the game exits,
     /// handing each error line butler logs to `on_error_line`.
-    fn run(&self, mut on_error_line: impl FnMut(String)) -> Result<()> {
+    fn run(&self, run: &mut Run, mut on_error_line: impl FnMut(String)) -> Result<()> {
         let LaunchCall {
             client,
             config,
@@ -1557,36 +1576,19 @@ impl LaunchCall<'_> {
             cave_id,
             target,
             emit,
-            run,
-            started,
             ..
         } = *self;
-        std::fs::create_dir_all(&config.prereqs_dir)
-            .with_context(|| format!("creating {}", config.prereqs_dir.display()))?;
-        let handheld = crate::handheld::available();
-        let params = LaunchParams {
-            cave_id: cave_id.to_string(),
-            prereqs_dir: Some(config.prereqs_dir.to_string_lossy().into_owned()),
-            profile_id: Some(profile_id),
-            target: target.map(str::to_string),
-            // The firmware's payloads come back to us to run; nothing else
-            // but a Linux build has a way onto its screen.
-            runtimes: handheld.then(crate::handheld::runtimes),
-            unpacked_app_images: Some(handheld),
-            allowed_strategies: handheld
-                .then(|| vec![LaunchStrategy::Native, LaunchStrategy::Runtime]),
-            ..Default::default()
-        };
-        client.call_streaming(params, |incoming| match incoming {
+        let mut desktop_start = None;
+        let mut worker = None;
+        let mut local_result = None;
+        let mut incoming = |incoming| match incoming {
             Incoming::Notification { method, params } => {
                 match AnyNotification::decode(&method, params) {
                     Ok(AnyNotification::LaunchRunning(n)) => {
-                        started.set(Some(Instant::now()));
-                        // Only a game butler runs itself has a pid.
-                        if let Some(pid) = n.pid.and_then(|pid| u32::try_from(pid).ok()) {
-                            run.borrow_mut().strategy = Some(Strategy::Native);
-                            crate::handheld::game_started(pid);
+                        if n.pid.is_some() {
+                            run.strategy = Some(Strategy::Native);
                         }
+                        desktop_start = Some(Instant::now());
                         emit.send(Event::LaunchRunning);
                     }
                     Ok(AnyNotification::LaunchExited(_)) => log::info!("game exited"),
@@ -1623,16 +1625,103 @@ impl LaunchCall<'_> {
                         return;
                     }
                 };
-                if let Err(error) = self.answer(&id, request) {
+                let answer = match request {
+                    AnyServerRequest::ExternalLaunch(params) => {
+                        if worker.is_some() || local_result.is_some() {
+                            let _ = client.reply_error(&id, -32600, "game already requested");
+                            return;
+                        }
+                        if client.is_closed() {
+                            return;
+                        }
+                        let spawn =
+                            target
+                                .context("unexpected external launch")
+                                .and_then(|choice| {
+                                    GameWorker::start(
+                                        choice, params, self.name, emit, self.quit, run,
+                                    )
+                                });
+                        let ok = spawn.is_ok();
+                        match spawn {
+                            Ok(game) => worker = Some(game),
+                            Err(error) => local_result = Some(Err(error)),
+                        }
+                        client.reply(&id, ExternalLaunchResult { started: Some(ok) })
+                    }
+                    AnyServerRequest::ExternalLaunchWait(_) => match worker.take() {
+                        Some(game) => {
+                            let outcome = game.wait(run);
+                            let crashed = outcome.is_err()
+                                && !self.quit.load(Ordering::Relaxed)
+                                && (run.signal.is_some()
+                                    || run.exit_code.is_some_and(|code| code != 0));
+                            local_result = Some(outcome);
+                            client.reply(
+                                &id,
+                                ExternalLaunchWaitResult {
+                                    crashed: Some(crashed),
+                                },
+                            )
+                        }
+                        None => client.reply_error(&id, -32600, "no game started"),
+                    },
+                    other => self.answer(&id, other),
+                };
+                if let Err(error) = answer {
                     if self.quit.load(Ordering::Relaxed) {
                         log::debug!("answering {method} after the quit: {error:#}");
                     } else {
                         log::warn!("answering {method}: {error:#}");
                     }
-                    let _ = client.reply_error(&id, -32603, &format!("{error:#}"));
+                    if target.is_some() {
+                        // A failed write can leave both peers waiting on this launch.
+                        if let Ok(cancel) = client.cancel_handle() {
+                            cancel.cancel();
+                        }
+                    } else {
+                        let _ = client.reply_error(&id, -32603, &format!("{error:#}"));
+                    }
                 }
             }
-        })?;
+        };
+        if let Some(choice) = target {
+            let rpc = client.call_streaming(
+                LaunchExternalParams {
+                    cave_id: cave_id.into(),
+                    profile_id: Some(profile_id),
+                    target: Some(choice.target.clone()),
+                },
+                &mut incoming,
+            );
+            // A lost start reply or disconnect before Wait leaves the child
+            // with us. Once started, its exit determines the launch outcome.
+            if let Some(game) = worker {
+                local_result = Some(game.wait(run));
+            }
+            if let Some(result) = local_result {
+                if let Err(error) = rpc {
+                    log::warn!("could not finish Butler launch session: {error:#}");
+                }
+                return result;
+            }
+            rpc?;
+        } else {
+            std::fs::create_dir_all(&config.prereqs_dir)
+                .with_context(|| format!("creating {}", config.prereqs_dir.display()))?;
+            let result = client.call_streaming(
+                LaunchParams {
+                    cave_id: cave_id.into(),
+                    profile_id: Some(profile_id),
+                    prereqs_dir: Some(config.prereqs_dir.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+                incoming,
+            );
+            // Quitting a supervised game closes the RPC connection.
+            run.seconds = desktop_start.map(|at| at.elapsed().as_secs());
+            result?;
+        }
         Ok(())
     }
 
@@ -1641,33 +1730,10 @@ impl LaunchCall<'_> {
         let LaunchCall {
             client,
             prompts,
-            name,
             emit,
-            run,
             ..
         } = *self;
         match request {
-            AnyServerRequest::RuntimeLaunch(p) => {
-                let candidate = p
-                    .candidate
-                    .as_ref()
-                    .context("runtime launch names no payload")?;
-                let content =
-                    crate::handheld::content_for(candidate, PathBuf::from(&p.full_target_path))
-                        .map_err(anyhow::Error::msg)?;
-                // butler's LaunchRunning came just before this, so the
-                // interface is hiding; the emulator's first frame is later
-                // than that.
-                let args = p.args.as_deref().unwrap_or(&[]);
-                let env = p.env.clone().unwrap_or_default();
-                let mut seen = Run::default();
-                let launched = crate::handheld::launch(name, &content, args, &env, &mut seen);
-                *run.borrow_mut() = seen;
-                match launched {
-                    Ok(()) => client.reply(id, RuntimeLaunchResult {}),
-                    Err(error) => client.reply_error(id, 500, &format!("{error:#}")),
-                }
-            }
             AnyServerRequest::PickManifestAction(p) => {
                 let names: Vec<&str> = p.actions.iter().map(|a| a.name.as_str()).collect();
                 let picked = if names.len() == 1 {
@@ -2802,6 +2868,173 @@ fn all_caves(client: &Client) -> Result<Vec<Cave>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_launch(
+        client: &Client,
+        choice: Option<&LaunchChoice>,
+    ) -> (Result<(), LaunchFailure>, Run) {
+        let config = Config {
+            butler: PathBuf::new(),
+            dbpath: PathBuf::new(),
+            api_key: None,
+            profile_id: None,
+            api_url: String::new(),
+            install_dir: PathBuf::new(),
+            prereqs_dir: std::env::temp_dir(),
+            low_power: false,
+            simulate_offline: true,
+        };
+        let emit = Emitter {
+            events: mpsc::channel().0,
+            waker: Waker::default(),
+        };
+        launch(
+            client,
+            &config,
+            &Prompts::default(),
+            1,
+            "cave",
+            choice,
+            "game",
+            &emit,
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn desktop_disconnect_preserves_native_run() {
+        use std::io::{BufRead, BufReader, Write};
+
+        // A supervised quit ends the connection without a Launch reply.
+        let (client, mut server) = Client::test_pair();
+        let peer = std::thread::spawn(move || {
+            let mut line = String::new();
+            BufReader::new(&server).read_line(&mut line).unwrap();
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()["method"],
+                "Launch"
+            );
+            server.write_all(concat!(
+                "{\"method\":\"LaunchRunning\",\"params\":{\"pid\":42}}\n",
+                "{\"method\":\"Log\",\"params\":{\"level\":\"error\",\"message\":\"from game\"}}\n",
+            ).as_bytes()).unwrap();
+        });
+        let (result, run) = test_launch(&client, None);
+        peer.join().unwrap();
+        assert_eq!(result.unwrap_err().log, ["from game"]);
+        assert_eq!(run.strategy, Some(Strategy::Native));
+        assert!(run.seconds.is_some());
+        assert_eq!(run.stderr_tail, "from game");
+    }
+
+    fn script_launch(
+        folder: &std::path::Path,
+    ) -> (LaunchChoice, crate::butlerd::types::ExternalLaunchParams) {
+        use crate::butlerd::types::{
+            Candidate, ExternalLaunchParams, ExternalLaunchTarget, Flavor, LaunchInspectResult,
+        };
+        let scan = LaunchInspectResult {
+            install_folder: folder.to_string_lossy().into_owned(),
+            candidates: vec![Candidate {
+                path: "game.sh".into(),
+                flavor: Flavor::Script,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let choice = crate::handheld::launch_choices(&scan).0.remove(0);
+        let params = ExternalLaunchParams {
+            working_directory: Some(scan.install_folder.clone()),
+            install_folder: scan.install_folder,
+            target: Some(ExternalLaunchTarget {
+                relative_path: "game.sh".into(),
+                full_target_path: folder.join("game.sh").to_string_lossy().into_owned(),
+                candidate: scan.candidates.into_iter().next(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        (choice, params)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn handheld_disconnect_keeps_the_game_and_its_result() {
+        use serde_json::json;
+        use std::io::{BufRead, BufReader, Write};
+
+        let folder = std::env::temp_dir().join(format!("zitch-disconnect-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let script = folder.join("game.sh");
+        std::os::unix::fs::symlink("/bin/sh", &script).unwrap();
+        let (choice, mut params) = script_launch(&folder);
+        for (send_wait, code) in [(false, 0), (true, 0), (true, 7)] {
+            params.args = vec![
+                "-c".into(),
+                format!("sleep 0.15; echo finished >&2; exit {code}"),
+            ];
+            let (client, server) = Client::test_pair();
+            let start = json!({"id":10, "method":"ExternalLaunch", "params":params});
+            let peer = std::thread::spawn(move || {
+                server
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(server);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                writeln!(reader.get_mut(), "{start}").unwrap();
+                line.clear();
+                reader.read_line(&mut line).unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap()["result"]["started"],
+                    true
+                );
+                if send_wait {
+                    let wait = json!({"id":11, "method":"ExternalLaunch.Wait", "params":{}});
+                    writeln!(reader.get_mut(), "{wait}").unwrap();
+                }
+                // Disconnect either before Wait or during it.
+            });
+            let (result, run) = test_launch(&client, Some(&choice));
+            peer.join().unwrap();
+            assert_eq!(run.exit_code, Some(code));
+            assert_eq!(run.stderr_tail.trim(), "finished");
+            assert!(run.seconds.is_some());
+            if code == 0 {
+                result.unwrap();
+            } else {
+                assert!(result.unwrap_err().message.contains("exit status: 7"));
+            }
+        }
+        std::fs::remove_file(script).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn failed_spawn_keeps_the_attempt_without_playtime() {
+        let folder = std::env::temp_dir().join(format!("zitch-missing-{}", std::process::id()));
+        assert!(!folder.exists());
+        let (choice, params) = script_launch(&folder);
+        let mut run = Run::default();
+        let emit = Emitter {
+            events: mpsc::channel().0,
+            waker: Waker::default(),
+        };
+        assert!(
+            GameWorker::start(
+                &choice,
+                params,
+                "game",
+                &emit,
+                &AtomicBool::new(false),
+                &mut run
+            )
+            .is_err()
+        );
+        assert_eq!(run.strategy, Some(Strategy::Native));
+        assert_eq!(run.launch_target.as_deref(), Some("native game.sh"));
+        assert_eq!(run.seconds, None);
+    }
 
     #[test]
     fn butler_version_labels() {
